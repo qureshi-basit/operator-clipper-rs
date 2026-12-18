@@ -451,3 +451,42 @@ is checked only with a stand-in engine.
 and record the timing line and both scores. Then run the real-VOD mode once with
 `--faster-whisper tiny.en --save-transcript vod.srt`, and re-run it from `vod.srt` to compare
 `--candidates` sizes. That closes M2.
+
+## 2026-12-18 — Whisper's non-speech tags count as silence
+
+**What changed**
+- New `rank::has_speech`. A window has speech only if it has a letter or digit outside
+  `[...]` and `(...)`. `rank` uses it in place of `text.trim().is_empty()`, so a window that
+  holds only `[BLANK_AUDIO]`, `[Music]`, `(upbeat music)`, `♪` or `...` gets `"llm":0` with no
+  model call, like an empty one.
+- A window with real words still sends its tags to the model unchanged. `[laughter] no way`
+  is a better clip than `no way`, and the model should see that.
+- Tests: the no-speech ranking test gets a second case (two tag-only windows, one tagged
+  spoken window, exactly one model call), plus a `has_speech` table that includes nested
+  and stray brackets and non-ASCII letters. No crates were added (21 unit tests).
+
+**Why this step.** The run that closes M2 (`ollama run llama3.2:3b`) was refused approval
+again in this unattended session. The previous step skipped the model for silent windows,
+but it checked for *blank* text, and real Whisper output is rarely blank. Engines fill
+silence and music with tags. So on the real VOD, the silent windows the skip was built for
+would have reached the model anyway, as prompts reading `Transcript: [Music]`. This step
+makes the skip work on real engine output, not only on the hand-written SRTs in the tests.
+
+**Gotcha.** "Empty transcript" is an API-shaped idea that speech-to-text output does not
+follow. whisper.cpp writes `[BLANK_AUDIO]` for silence, and Whisper models write `[Music]`
+or `(upbeat music)` for music, so a test that stands in for the engine with a blank SRT
+passes while the real engine sends the model text that looks like speech to a string check.
+Dropping the tags on every path would also be wrong: in a window with speech, `[laughter]`
+is the best highlight signal in the transcript. So the tags count as nothing when deciding
+*whether* to ask the model, and they stay in the text it is asked about.
+
+**Not verified.** Still no run against a real model or a real Whisper engine. The tag
+spellings come from what whisper.cpp and Whisper models are known to write. They were not
+captured from a run here. An unclosed `(` in real speech hides the words after it from the
+check. A window that is only such text would be scored 0, which is rare and not handled.
+
+**Next step.** Unchanged: run
+`CLIPPER_REAL_RANK_CMD="ollama run llama3.2:3b" cargo test --test real_models -- --nocapture`
+and record the timing line and both scores. Then run the real-VOD mode with
+`--faster-whisper tiny.en --save-transcript vod.srt`, and count the `has no speech` lines
+next to the `loud_rank > 5` count. That closes M2.

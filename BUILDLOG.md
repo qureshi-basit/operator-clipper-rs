@@ -105,3 +105,39 @@ not run in this session. The ffmpeg extraction arguments are tested only as argu
 **Next step.** Install whisper.cpp with a `ggml-tiny.en` model and a small Ollama model, run
 `detect --whisper-model … --rank-cmd "ollama run …"` on a real VOD, and record the result
 and timings here. That validated run is what closes M2.
+
+## 2026-12-18 — End-to-end test of the whole `detect` pipeline
+
+**What changed**
+- New `tests/e2e.rs`. It has ffmpeg build a synthetic 40 s video (test pattern plus a tone
+  that is medium at 5-10 s and loud at 20-25 s), then runs the built binary through
+  `CARGO_BIN_EXE_clipper` four ways: plain `detect`, `--transcript` + `--rank-cmd`,
+  `--whisper-model`, and `cut`.
+- The stand-in LLM is `sh rank.sh`, which greps the prompt from stdin and scores the
+  "insane" window 9. The test asserts that ranking moves the quieter window above the louder
+  one. A stand-in `whisper-cli` placed first on `PATH` checks that it got a non-empty WAV and
+  writes the SRT, and the output must match the `--transcript` run byte for byte. `ffprobe`
+  confirms the `cut` output is 1080x1920.
+- CI now installs ffmpeg so the test runs there. Locally it skips with a message when ffmpeg
+  is missing. No crates were added (18 tests in total).
+
+**Why this step.** Every M2 piece so far was tested only as a unit, and the README said
+the ffmpeg commands had been "checked by hand". This test covers the wiring between the
+pieces (argument parsing, temp dirs, `PATH` lookup, stdin piping, JSON output) on every push.
+It also gives the real-model run that closes M2 a known-good baseline to compare against.
+
+**Gotcha.** The last entry avoided writing an executable stub inside unit tests because of
+`ETXTBSY`. Here the stub has to be a real file on `PATH`, since the binary looks up
+`whisper-cli` by name. This is safe because each file under `tests/` is its own test
+binary, so its own process, and this one has a single `#[test]`. No other thread in that
+process can fork while the stub's write handle is open. The LLM stand-in needs no exec
+bit at all: `--rank-cmd "sh rank.sh"` makes `sh` *read* the script, so stdin stays free for
+the prompt.
+
+**Not verified.** Still no run with real whisper.cpp or a real local model. `whisper-cli` is
+not installed here, and checking the local Ollama models needed approval that was not given
+in this unattended session.
+
+**Next step.** Install whisper.cpp with `ggml-tiny.en` and pull a small Ollama model, run
+`detect --whisper-model … --rank-cmd "ollama run …"` on a real VOD, and record the output and
+timings here to close M2.

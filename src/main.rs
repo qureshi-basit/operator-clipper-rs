@@ -2,10 +2,17 @@
 
 mod rank;
 mod transcript;
+mod whisper;
 
 use std::process::{exit, Command};
 
-const USAGE: &str = "usage:\n  clipper detect <video> [--window SECS] [--top N] [--transcript FILE.srt [--rank-cmd CMD]]\n  clipper cut <video> <start_secs> <end_secs> <out.mp4>";
+const USAGE: &str = "usage:\n  clipper detect <video> [--window SECS] [--top N] [--transcript FILE.srt | --whisper-model MODEL.bin] [--rank-cmd CMD]\n  clipper cut <video> <start_secs> <end_secs> <out.mp4>";
+
+/// Where `detect` gets the spoken text from.
+enum Transcript<'a> {
+    Srt(&'a str),
+    Whisper { model: &'a str },
+}
 
 #[derive(Debug, PartialEq)]
 pub struct Clip {
@@ -153,20 +160,30 @@ fn detect(
     video: &str,
     window: usize,
     top: usize,
-    srt: Option<&str>,
+    source: Option<Transcript>,
     rank_cmd: Option<&str>,
 ) -> Result<String, String> {
-    if rank_cmd.is_some() && srt.is_none() {
-        return Err("--rank-cmd needs --transcript: the LLM ranks what was said".into());
+    if rank_cmd.is_some() && source.is_none() {
+        return Err(
+            "--rank-cmd needs --transcript or --whisper-model: the LLM ranks what was said".into(),
+        );
     }
     let mut llm = rank_cmd
         .map(|c| rank::CommandLlm::parse(c).ok_or("--rank-cmd is empty"))
         .transpose()?;
-    // Read the transcript first so a bad path fails before the slow ffmpeg pass.
-    let segments = srt
-        .map(|p| {
-            let src = std::fs::read_to_string(p).map_err(|e| format!("could not read {p}: {e}"))?;
-            transcript::parse_srt(&src).map_err(|e| format!("{p}: {e}"))
+    // Get the transcript first so a bad path fails before the slow loudness pass.
+    let segments = source
+        .map(|s| {
+            let (name, src) = match s {
+                Transcript::Srt(p) => (
+                    p,
+                    std::fs::read_to_string(p).map_err(|e| format!("could not read {p}: {e}"))?,
+                ),
+                Transcript::Whisper { model } => {
+                    (whisper::WHISPER_BIN, whisper::transcribe(video, model)?)
+                }
+            };
+            transcript::parse_srt(&src).map_err(|e| format!("{name}: {e}"))
         })
         .transpose()?;
     let args: Vec<String> = [
@@ -205,20 +222,25 @@ fn detect(
 fn run(args: &[String]) -> Result<(), String> {
     match args {
         [cmd, video, rest @ ..] if cmd.as_str() == "detect" => {
-            let (mut window, mut top, mut srt, mut rank_cmd) = (30, 5, None, None);
+            let (mut window, mut top, mut source, mut rank_cmd) = (30, 5, None, None);
             let mut it = rest.iter();
             while let Some(flag) = it.next() {
                 let val = it.next().ok_or(USAGE)?;
                 let num = || val.parse::<usize>().map_err(|_| USAGE.to_string());
+                let mut set_source = |s| match source.replace(s) {
+                    Some(_) => Err("give either --transcript or --whisper-model, not both"),
+                    None => Ok(()),
+                };
                 match flag.as_str() {
                     "--window" => window = num()?,
                     "--top" => top = num()?,
-                    "--transcript" => srt = Some(val.as_str()),
+                    "--transcript" => set_source(Transcript::Srt(val))?,
+                    "--whisper-model" => set_source(Transcript::Whisper { model: val })?,
                     "--rank-cmd" => rank_cmd = Some(val.as_str()),
                     _ => return Err(USAGE.into()),
                 }
             }
-            println!("{}", detect(video, window, top, srt, rank_cmd)?);
+            println!("{}", detect(video, window, top, source, rank_cmd)?);
             Ok(())
         }
         [cmd, video, start, end, out] if cmd.as_str() == "cut" => {
@@ -305,5 +327,16 @@ some other ffmpeg line
         let a = cut_args("in.mp4", 1.5, 4.0, "out.mp4");
         assert_eq!(&a[4..10], &["-ss", "1.5", "-i", "in.mp4", "-t", "2.5"]);
         assert_eq!(a.last().unwrap(), "out.mp4");
+    }
+
+    #[test]
+    fn detect_flag_conflicts_fail_before_ffmpeg() {
+        let args = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let both = run(&args(
+            "detect v.mp4 --transcript t.srt --whisper-model m.bin",
+        ));
+        assert!(both.unwrap_err().contains("not both"));
+        let unranked = run(&args("detect v.mp4 --rank-cmd cat"));
+        assert!(unranked.unwrap_err().contains("--whisper-model"));
     }
 }

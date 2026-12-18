@@ -299,3 +299,41 @@ Plain `cargo test` passes, and in it the real-model test skips.
 `CLIPPER_REAL_RANK_CMD="ollama run llama3.2:3b" cargo test --test real_models -- --nocapture`
 and record the timing line and both scores here. Then install `whisper-ctranslate2`, run the
 VOD mode on a real stream VOD, and record the `loud_rank > 5` count. That closes M2.
+
+## 2026-12-18 — Tolerant score parsing and one retry per window
+
+**What changed**
+- `rank::parse_score` now skips Markdown and bracket decoration between `SCORE:` and the
+  number, so `**SCORE:** 7`, `SCORE: **8**`, `SCORE: [6]` and a backticked `5` parse.
+  `SCORE: -3` and `**SCORE:** 11` are still rejected.
+- `rank::rank` asks the model again, once, with the same prompt, when a reply has no score.
+  It prints `llm: window S-E gave no score, asking again` to stderr. A second miss is still a
+  hard error, which now says "after one retry".
+- Tests: new `parse_score` cases, and the bad-reply test covers both paths. In the first, a
+  stray reply is followed by a good one, and the score is used. In the second, two misses
+  give an error, and the fake model's empty reply list proves no third call is made. No
+  crates were added (20 tests).
+
+**Why this step.** M2's last open item is the real-model run with `--top 5 --candidates 20`,
+which makes 20 model calls. Before this change, one off-format reply anywhere in those 20 threw
+away the whole run, and Markdown-heavy replies are exactly what small chat models like
+`llama3.2:3b` produce. The real run still needed approval this unattended session did not
+have, so this step removes the most likely way that run would fail before it gives any numbers.
+
+**Gotcha.** The parser already took the *last* `SCORE:` to survive echoed instructions, and
+that looked robust. But `"**SCORE:** 7"` lowercases to `"**score:** 7"`, and the text after
+`score:` begins with `**`, not a digit. `trim_start()` strips only whitespace, so the old
+parser found no digits and rejected a correct answer. The model bolded the label, and the
+closing `**` ended up between the colon and the number. The fix is to trim a small set of
+decoration characters (asterisks, underscores, backticks, `[`, `(` and quotes) instead of
+whitespace alone. A minus sign is deliberately not in that set, so `-3` stays an error and
+does not quietly become 3.
+
+**Not verified.** Still no run against a real model or a real Whisper engine. The decorated
+reply formats come from how small chat models commonly answer. They are not a captured
+`llama3.2:3b` transcript.
+
+**Next step.** Unchanged: run
+`CLIPPER_REAL_RANK_CMD="ollama run llama3.2:3b" cargo test --test real_models -- --nocapture`,
+record the timing line, both scores and any "asking again" lines. Then do the real-VOD mode
+with `whisper-ctranslate2`. That closes M2.

@@ -36,8 +36,9 @@ and cuts vertical clips.
   `{"start":120,"end":150,"score":11.42,"text":"…","llm":9,"loud_rank":2}`. `CMD` is run once per window
   with the prompt on stdin and must print a reply containing `SCORE: N`, for example
   `--rank-cmd "ollama run llama3.2"`. It is split on whitespace and run without a shell,
-  so arguments cannot contain spaces. A reply with no 0-10 score stops the run with an
-  error naming the window. Each ranked window also gets `"loud_rank":N`, its 1-based place in
+  so arguments cannot contain spaces. Markdown or brackets around the number
+  (`**SCORE:** 7`, `SCORE: [7]`) are accepted. A reply with no 0-10 score is asked again
+  once (noted on stderr). A second miss stops the run with an error naming the window. Each ranked window also gets `"loud_rank":N`, its 1-based place in
   loudness order before the LLM reordered it, so a pick whose `loud_rank` is above `--top`
   is one loudness alone would have dropped. A line like `llm: rated 5 windows in 3.2s` goes
   to stderr, so stdout stays pure JSON.
@@ -50,7 +51,8 @@ and cuts vertical clips.
   and encodes H.264/AAC.
 - Unit tests cover ebur128 log parsing, per-second bucketing, window scoring/selection,
   JSON output (including string escaping), SRT parsing/slicing, the ffmpeg cut
-  arguments, and LLM prompt building, reply parsing and ranking (with a fake model, plus a
+  arguments, and LLM prompt building, reply parsing (including Markdown-decorated scores),
+  ranking and the one-retry rule (with a fake model, plus a
   stdin round trip through `cat`), the audio-extraction, `whisper-cli` and
   `whisper-ctranslate2` arguments, reading the SRT back from a stand-in for each engine (an
   `sh -c` script), and the detect flag conflicts.
@@ -100,7 +102,7 @@ vertical clips and post them.
 - M2 — transcript (whisper.cpp / faster-whisper) and LLM ranking of candidate windows
   (in progress: SRT transcript import, per-window text, LLM ranking through a local
   command, a wider LLM candidate pool (`--candidates`), per-window `loud_rank` and LLM
-  timing for measuring the ranker, running whisper.cpp (`--whisper-model`) or faster-whisper (`--faster-whisper`)
+  timing for measuring the ranker, tolerant score parsing with one retry per window, running whisper.cpp (`--whisper-model`) or faster-whisper (`--faster-whisper`)
   from clipper, and an end-to-end test of the whole pipeline with real ffmpeg and stand-in
   models done, plus an opt-in real-model test (`tests/real_models.rs`) that turns that run into
   one command; actually running it with a real Whisper engine and a real local model is still to do)

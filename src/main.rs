@@ -6,7 +6,7 @@ mod whisper;
 
 use std::process::{exit, Command};
 
-const USAGE: &str = "usage:\n  clipper detect <video> [--window SECS] [--top N] [--transcript FILE.srt | --whisper-model MODEL.bin | --faster-whisper MODEL] [--rank-cmd CMD]\n  clipper cut <video> <start_secs> <end_secs> <out.mp4>";
+const USAGE: &str = "usage:\n  clipper detect <video> [--window SECS] [--top N] [--transcript FILE.srt | --whisper-model MODEL.bin | --faster-whisper MODEL] [--rank-cmd CMD [--candidates K]]\n  clipper cut <video> <start_secs> <end_secs> <out.mp4>";
 
 /// Where `detect` gets the spoken text from.
 enum Transcript<'a> {
@@ -165,6 +165,7 @@ fn detect(
     top: usize,
     source: Option<Transcript>,
     rank_cmd: Option<&str>,
+    candidates: Option<usize>,
 ) -> Result<String, String> {
     if rank_cmd.is_some() && source.is_none() {
         return Err(
@@ -173,6 +174,14 @@ fn detect(
                 .into(),
         );
     }
+    // The LLM rates `pool` loudness windows and the best `top` are kept, so a quieter but
+    // better window can still make the cut.
+    let pool = match candidates {
+        None => top,
+        Some(_) if rank_cmd.is_none() => return Err("--candidates needs --rank-cmd".into()),
+        Some(k) if k < top => return Err(format!("--candidates {k} is less than --top {top}")),
+        Some(k) => k,
+    };
     let mut llm = rank_cmd
         .map(|c| rank::CommandLlm::parse(c).ok_or("--rank-cmd is empty"))
         .transpose()?;
@@ -212,7 +221,7 @@ fn detect(
         return Err(format!("ffmpeg failed:\n{log}"));
     }
     let loud = per_second(&parse_ebur128(&log));
-    let mut clips = top_windows(&loud, window, top);
+    let mut clips = top_windows(&loud, window, pool);
     if let Some(segs) = &segments {
         for c in &mut clips {
             c.text = Some(transcript::text_in(segs, c.start as f64, c.end as f64));
@@ -221,6 +230,7 @@ fn detect(
     if let Some(llm) = &mut llm {
         rank::rank(llm, &mut clips)?;
     }
+    clips.truncate(top);
     Ok(to_json(&clips))
 }
 
@@ -228,6 +238,7 @@ fn run(args: &[String]) -> Result<(), String> {
     match args {
         [cmd, video, rest @ ..] if cmd.as_str() == "detect" => {
             let (mut window, mut top, mut source, mut rank_cmd) = (30, 5, None, None);
+            let mut candidates = None;
             let mut it = rest.iter();
             while let Some(flag) = it.next() {
                 let val = it.next().ok_or(USAGE)?;
@@ -251,10 +262,14 @@ fn run(args: &[String]) -> Result<(), String> {
                         model: val,
                     })?,
                     "--rank-cmd" => rank_cmd = Some(val.as_str()),
+                    "--candidates" => candidates = Some(num()?),
                     _ => return Err(USAGE.into()),
                 }
             }
-            println!("{}", detect(video, window, top, source, rank_cmd)?);
+            println!(
+                "{}",
+                detect(video, window, top, source, rank_cmd, candidates)?
+            );
             Ok(())
         }
         [cmd, video, start, end, out] if cmd.as_str() == "cut" => {
@@ -356,5 +371,11 @@ some other ffmpeg line
         assert!(both.unwrap_err().contains("only one of"));
         let unranked = run(&args("detect v.mp4 --rank-cmd cat"));
         assert!(unranked.unwrap_err().contains("--faster-whisper"));
+        let pool = run(&args("detect v.mp4 --transcript t.srt --candidates 9"));
+        assert_eq!(pool.unwrap_err(), "--candidates needs --rank-cmd");
+        let small = run(&args(
+            "detect v.mp4 --top 3 --transcript t.srt --rank-cmd cat --candidates 2",
+        ));
+        assert!(small.unwrap_err().contains("less than --top 3"));
     }
 }

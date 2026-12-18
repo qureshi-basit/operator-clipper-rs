@@ -103,6 +103,14 @@ fn detect_rank_and_cut_end_to_end() {
         "{ranked}"
     );
 
+    // --candidates: the LLM rates 2 windows but only 1 is kept, so the quieter window that
+    // plain --top 1 would drop is the one that comes out.
+    let mut pool_args = srt_args.to_vec();
+    pool_args[5] = "1";
+    pool_args.extend(["--candidates", "2"]);
+    let pooled = stdout_ok(clipper(&pool_args, None));
+    assert_eq!(pooled, format!("{}}}]", clips[0]), "{ranked}");
+
     // --whisper-model: a stand-in whisper-cli checks it got the extracted WAV (`-f`, $4) and
     // writes the same SRT to `-of` ($7) + ".srt", so the output must match the --transcript run.
     let stub = dir.join("bin/whisper-cli");

@@ -1,0 +1,12 @@
+[package]
+license = "MIT"
+name = "operator-clipper-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Find loud highlight moments in a VOD and cut vertical clips with ffmpeg"
+
+[[bin]]
+name = "clipper"
+path = "src/main.rs"
+
+[dependencies]

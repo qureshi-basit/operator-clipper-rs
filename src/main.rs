@@ -1,0 +1,183 @@
+//! clipper M1: loudness-based highlight detection + 9:16 cutting, both by shelling out to ffmpeg. std-only.
+
+use std::process::{exit, Command};
+
+const USAGE: &str = "usage:\n  clipper detect <video> [--window SECS] [--top N]\n  clipper cut <video> <start_secs> <end_secs> <out.mp4>";
+
+#[derive(Debug, PartialEq)]
+pub struct Clip {
+    pub start: usize,
+    pub end: usize,
+    /// Mean momentary loudness of the window minus the whole video's median, in LU.
+    pub score: f64,
+}
+
+/// Pulls (t, M) pairs from ffmpeg `ebur128=framelog=info` stderr lines like
+/// `[Parsed_ebur128_0 @ 0x..] t: 0.299977   TARGET:-23 LUFS    M:-120.7 S:-120.7 ...`.
+pub fn parse_ebur128(log: &str) -> Vec<(f64, f64)> {
+    fn field(line: &str, key: &str) -> Option<f64> {
+        let rest = &line[line.find(key)? + key.len()..];
+        rest.split_whitespace().next()?.parse().ok()
+    }
+    log.lines()
+        .filter_map(|l| Some((field(l, " t:")?, field(l, " M:")?)))
+        .collect()
+}
+
+/// Loudest momentary value in each whole second; seconds with no sample get -120 (silence).
+pub fn per_second(samples: &[(f64, f64)]) -> Vec<f64> {
+    let len = samples.iter().map(|&(t, _)| t as usize + 1).max().unwrap_or(0);
+    let mut out = vec![-120.0; len];
+    for &(t, m) in samples {
+        let s = &mut out[t as usize];
+        *s = s.max(m);
+    }
+    out
+}
+
+/// Greedy top-N non-overlapping windows by mean loudness above the median.
+pub fn top_windows(loud: &[f64], window: usize, n: usize) -> Vec<Clip> {
+    if window == 0 || loud.len() < window {
+        return Vec::new();
+    }
+    let mut sorted = loud.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let median = sorted[sorted.len() / 2];
+    let mut cands: Vec<Clip> = (0..=loud.len() - window)
+        .map(|s| Clip {
+            start: s,
+            end: s + window,
+            score: loud[s..s + window].iter().sum::<f64>() / window as f64 - median,
+        })
+        .collect();
+    cands.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut picked: Vec<Clip> = Vec::new();
+    for c in cands {
+        if picked.len() == n {
+            break;
+        }
+        if picked.iter().all(|p| c.end <= p.start || c.start >= p.end) {
+            picked.push(c);
+        }
+    }
+    picked
+}
+
+pub fn to_json(clips: &[Clip]) -> String {
+    let items: Vec<String> = clips
+        .iter()
+        .map(|c| format!("{{\"start\":{},\"end\":{},\"score\":{:.2}}}", c.start, c.end, c.score))
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+/// ffmpeg args for a vertical 1080x1920 cut, center crop (keeps full width if already narrower than 9:16).
+pub fn cut_args(video: &str, start: f64, end: f64, out: &str) -> Vec<String> {
+    let dur = format!("{}", end - start);
+    let ss = format!("{start}");
+    [
+        "-hide_banner", "-loglevel", "error", "-y", "-ss", ss.as_str(), "-i", video, "-t", dur.as_str(),
+        "-vf", "crop=min(iw\\,ih*9/16):ih,scale=1080:1920", "-c:v", "libx264", "-c:a", "aac", out,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+fn ffmpeg(args: &[String]) -> Result<std::process::Output, String> {
+    Command::new("ffmpeg").args(args).output().map_err(|e| format!("could not run ffmpeg: {e}"))
+}
+
+fn detect(video: &str, window: usize, top: usize) -> Result<String, String> {
+    let args: Vec<String> = ["-hide_banner", "-nostats", "-i", video, "-vn", "-af", "ebur128=framelog=info", "-f", "null", "-"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let out = ffmpeg(&args)?;
+    let log = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(format!("ffmpeg failed:\n{log}"));
+    }
+    let loud = per_second(&parse_ebur128(&log));
+    Ok(to_json(&top_windows(&loud, window, top)))
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    match args {
+        [cmd, video, rest @ ..] if cmd.as_str() == "detect" => {
+            let (mut window, mut top) = (30, 5);
+            let mut it = rest.iter();
+            while let Some(flag) = it.next() {
+                let val = it.next().and_then(|v| v.parse().ok()).ok_or(USAGE)?;
+                match flag.as_str() {
+                    "--window" => window = val,
+                    "--top" => top = val,
+                    _ => return Err(USAGE.into()),
+                }
+            }
+            println!("{}", detect(video, window, top)?);
+            Ok(())
+        }
+        [cmd, video, start, end, out] if cmd.as_str() == "cut" => {
+            let (start, end): (f64, f64) = match (start.parse(), end.parse()) {
+                (Ok(s), Ok(e)) if e > s && s >= 0.0 => (s, e),
+                _ => return Err("start/end must be seconds with end > start >= 0".into()),
+            };
+            let o = ffmpeg(&cut_args(video, start, end, out))?;
+            if !o.status.success() {
+                return Err(format!("ffmpeg failed:\n{}", String::from_utf8_lossy(&o.stderr)));
+            }
+            Ok(())
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(e) = run(&args) {
+        eprintln!("{e}");
+        exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ebur128_log() {
+        let log = "\
+[Parsed_ebur128_0 @ 0x5ca2] t: 0.0999773  TARGET:-23 LUFS    M:-120.7 S:-120.7     I: -70.0 LUFS       LRA:   0.0 LU
+some other ffmpeg line
+[Parsed_ebur128_0 @ 0x5ca2] t: 1.5        TARGET:-23 LUFS    M: -18.2 S: -20.0     I: -19.0 LUFS       LRA:   0.0 LU";
+        assert_eq!(parse_ebur128(log), vec![(0.0999773, -120.7), (1.5, -18.2)]);
+    }
+
+    #[test]
+    fn buckets_per_second() {
+        let s = [(0.1, -30.0), (0.9, -20.0), (2.5, -10.0)];
+        assert_eq!(per_second(&s), vec![-20.0, -120.0, -10.0]);
+    }
+
+    #[test]
+    fn picks_loud_non_overlapping_windows() {
+        // Quiet baseline with spikes at 10..13 and 30..33.
+        let mut loud = vec![-40.0; 50];
+        for i in 10..13 { loud[i] = -10.0; }
+        for i in 30..33 { loud[i] = -15.0; }
+        let clips = top_windows(&loud, 3, 2);
+        assert_eq!((clips[0].start, clips[0].end), (10, 13));
+        assert_eq!((clips[1].start, clips[1].end), (30, 33));
+        assert!((clips[0].score - 30.0).abs() < 1e-9);
+        assert!(top_windows(&loud, 60, 2).is_empty());
+    }
+
+    #[test]
+    fn json_and_cut_args() {
+        assert_eq!(to_json(&[Clip { start: 1, end: 4, score: 2.5 }]), r#"[{"start":1,"end":4,"score":2.50}]"#);
+        let a = cut_args("in.mp4", 1.5, 4.0, "out.mp4");
+        assert_eq!(&a[4..10], &["-ss", "1.5", "-i", "in.mp4", "-t", "2.5"]);
+        assert_eq!(a.last().unwrap(), "out.mp4");
+    }
+}

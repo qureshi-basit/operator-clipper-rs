@@ -27,10 +27,10 @@ pub fn parse_ebur128(log: &str) -> Vec<(f64, f64)> {
 /// Loudest momentary value in each whole second; seconds with no sample get -120 (silence).
 pub fn per_second(samples: &[(f64, f64)]) -> Vec<f64> {
     let len = samples.iter().map(|&(t, _)| t as usize + 1).max().unwrap_or(0);
-    let mut out = vec![-120.0; len];
+    let mut out: Vec<f64> = vec![-120.0; len];
     for &(t, m) in samples {
         let s = &mut out[t as usize];
-        *s = s.max(m);
+        *s = (*s).max(m);
     }
     out
 }

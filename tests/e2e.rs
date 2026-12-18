@@ -91,15 +91,19 @@ fn detect_rank_and_cut_end_to_end() {
         "--rank-cmd",
         &rank_cmd,
     ];
-    let ranked = stdout_ok(clipper(&srt_args, None));
+    let out = clipper(&srt_args, None);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(stderr.contains("llm: rated 2 windows in "), "{stderr}");
+    let ranked = stdout_ok(out);
     let clips: Vec<&str> = ranked.split("},{").collect();
     assert_eq!(clips.len(), 2, "{ranked}");
+    // loud_rank records that the LLM pulled the top pick up from second place on loudness.
     assert!(
-        clips[0].contains("\"text\":\"no way, that's insane\",\"llm\":9"),
+        clips[0].contains("\"text\":\"no way, that's insane\",\"llm\":9,\"loud_rank\":2"),
         "{ranked}"
     );
     assert!(
-        clips[1].contains("\"text\":\"ok moving on\",\"llm\":2"),
+        clips[1].contains("\"text\":\"ok moving on\",\"llm\":2,\"loud_rank\":1"),
         "{ranked}"
     );
 

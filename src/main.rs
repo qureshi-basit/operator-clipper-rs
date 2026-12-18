@@ -27,6 +27,8 @@ pub struct Clip {
     pub text: Option<String>,
     /// 0-10 LLM highlight score, when `--rank-cmd` was given.
     pub llm: Option<u8>,
+    /// 1-based position in loudness order before the LLM reordered it, when `--rank-cmd` was given.
+    pub loud_rank: Option<usize>,
 }
 
 /// Pulls (t, M) pairs from ffmpeg `ebur128=framelog=info` stderr lines like
@@ -71,6 +73,7 @@ pub fn top_windows(loud: &[f64], window: usize, n: usize) -> Vec<Clip> {
             score: loud[s..s + window].iter().sum::<f64>() / window as f64 - median,
             text: None,
             llm: None,
+            loud_rank: None,
         })
         .collect();
     cands.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -115,8 +118,12 @@ pub fn to_json(clips: &[Clip]) -> String {
                 .map(|t| format!(",\"text\":{}", json_str(t)))
                 .unwrap_or_default();
             let llm = c.llm.map(|n| format!(",\"llm\":{n}")).unwrap_or_default();
+            let loud = c
+                .loud_rank
+                .map(|n| format!(",\"loud_rank\":{n}"))
+                .unwrap_or_default();
             format!(
-                "{{\"start\":{},\"end\":{},\"score\":{:.2}{text}{llm}}}",
+                "{{\"start\":{},\"end\":{},\"score\":{:.2}{text}{llm}{loud}}}",
                 c.start, c.end, c.score
             )
         })
@@ -228,7 +235,14 @@ fn detect(
         }
     }
     if let Some(llm) = &mut llm {
+        let started = std::time::Instant::now();
         rank::rank(llm, &mut clips)?;
+        // stderr, so the JSON on stdout stays machine-readable.
+        eprintln!(
+            "llm: rated {} windows in {:.1}s",
+            clips.len(),
+            started.elapsed().as_secs_f64()
+        );
     }
     clips.truncate(top);
     Ok(to_json(&clips))
@@ -339,6 +353,7 @@ some other ffmpeg line
                 score: 2.5,
                 text: None,
                 llm: None,
+                loud_rank: None,
             }]),
             r#"[{"start":1,"end":4,"score":2.50}]"#
         );
@@ -348,10 +363,11 @@ some other ffmpeg line
             score: 0.0,
             text: Some("say \"gg\"\\\n\u{1}é".into()),
             llm: Some(8),
+            loud_rank: Some(3),
         };
         assert_eq!(
             to_json(&[c]),
-            r#"[{"start":0,"end":1,"score":0.00,"text":"say \"gg\"\\\n\u0001é","llm":8}]"#
+            r#"[{"start":0,"end":1,"score":0.00,"text":"say \"gg\"\\\n\u0001é","llm":8,"loud_rank":3}]"#
         );
         let a = cut_args("in.mp4", 1.5, 4.0, "out.mp4");
         assert_eq!(&a[4..10], &["-ss", "1.5", "-i", "in.mp4", "-t", "2.5"]);

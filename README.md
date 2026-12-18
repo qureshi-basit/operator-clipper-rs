@@ -33,11 +33,14 @@ and cuts vertical clips.
   and `--faster-whisper` may be given.
 - `--rank-cmd CMD` (needs one of the three transcript flags) asks a local LLM to rate each window from 0 to 10
   and orders the output by that rating. Ties keep their loudness order:
-  `{"start":120,"end":150,"score":11.42,"text":"…","llm":9}`. `CMD` is run once per window
+  `{"start":120,"end":150,"score":11.42,"text":"…","llm":9,"loud_rank":2}`. `CMD` is run once per window
   with the prompt on stdin and must print a reply containing `SCORE: N`, for example
   `--rank-cmd "ollama run llama3.2"`. It is split on whitespace and run without a shell,
   so arguments cannot contain spaces. A reply with no 0-10 score stops the run with an
-  error naming the window.
+  error naming the window. Each ranked window also gets `"loud_rank":N`, its 1-based place in
+  loudness order before the LLM reordered it, so a pick whose `loud_rank` is above `--top`
+  is one loudness alone would have dropped. A line like `llm: rated 5 windows in 3.2s` goes
+  to stderr, so stdout stays pure JSON.
 - `--candidates K` (needs `--rank-cmd`, `K >= N`) sends the `K` loudest windows to the LLM
   and keeps the `N` it rates highest. Without it the LLM sees only the top `N`, so it can
   reorder them but never bring in a quieter window. `--top 5 --candidates 20` costs 20
@@ -53,7 +56,8 @@ and cuts vertical clips.
   `sh -c` script), and the detect flag conflicts.
 - An end-to-end test (`tests/e2e.rs`) runs the built `clipper` binary with real ffmpeg on a
   synthetic 40 s video. It checks plain `detect`, `--transcript` + `--rank-cmd` (a stand-in
-  `sh` script plays the LLM and reorders the windows), `--top 1 --candidates 2` (the
+  `sh` script plays the LLM and reorders the windows; `loud_rank` and the stderr timing line
+  are checked), `--top 1 --candidates 2` (the
   quieter window the LLM prefers is the one kept), `--whisper-model` with a stand-in
   `whisper-cli` on `PATH`, `--faster-whisper` with a stand-in `whisper-ctranslate2` (both
   must give the same output as the SRT run), and that `cut` writes 1080x1920. It skips when
@@ -87,7 +91,8 @@ vertical clips and post them.
 - **M1 — loudness detection + 9:16 cut via ffmpeg (done; built and tested in CI)**
 - M2 — transcript (whisper.cpp / faster-whisper) and LLM ranking of candidate windows
   (in progress: SRT transcript import, per-window text, LLM ranking through a local
-  command, a wider LLM candidate pool (`--candidates`), running whisper.cpp (`--whisper-model`) or faster-whisper (`--faster-whisper`)
+  command, a wider LLM candidate pool (`--candidates`), per-window `loud_rank` and LLM
+  timing for measuring the ranker, running whisper.cpp (`--whisper-model`) or faster-whisper (`--faster-whisper`)
   from clipper, and an end-to-end test of the whole pipeline with real ffmpeg and stand-in
   models done; a validated run with a real Whisper engine and a real local model still to do)
 - M3 — burned-in captions (ASS subtitles via ffmpeg), face-aware crop

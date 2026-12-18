@@ -8,7 +8,7 @@ and cuts vertical clips.
 
 ## What works today
 
-- `clipper detect <video> [--window SECS] [--top N] [--transcript FILE.srt]` (defaults: 30 s windows, top 5)
+- `clipper detect <video> [--window SECS] [--top N] [--transcript FILE.srt | --whisper-model MODEL.bin] [--rank-cmd CMD]` (defaults: 30 s windows, top 5)
   runs `ffmpeg -af ebur128=framelog=info`, parses momentary loudness (M) from the log,
   keeps the loudest value per second and scores every window as
   *mean loudness − median loudness of the whole video* (LU). It prints the top N
@@ -17,10 +17,14 @@ and cuts vertical clips.
 - `--transcript FILE.srt` attaches the spoken text to each window:
   `{"start":120,"end":150,"score":11.42,"text":"no way, that's insane"}`. Every SRT cue
   that overlaps the window counts. The SRT can come from whisper.cpp
-  (`whisper-cli -m model.bin -f audio.wav -osrt`) or any tool that writes SubRip. Clipper
-  does not run Whisper itself yet. A malformed cue stops it with an error that names the
-  cue number.
-- `--rank-cmd CMD` (needs `--transcript`) asks a local LLM to rate each window from 0 to 10
+  (`whisper-cli -m model.bin -f audio.wav -osrt`) or any tool that writes SubRip. A
+  malformed cue stops it with an error that names the cue number.
+- `--whisper-model MODEL.bin` (instead of `--transcript`) makes the transcript itself:
+  ffmpeg writes the audio as 16 kHz mono WAV to a temp dir, then
+  `whisper-cli -m MODEL.bin -f audio.wav -osrt -of <tmp>/transcript` runs and its SRT
+  goes through the same parser. Needs whisper.cpp's `whisper-cli` on `PATH`. The temp dir
+  is deleted afterwards.
+- `--rank-cmd CMD` (needs `--transcript` or `--whisper-model`) asks a local LLM to rate each window from 0 to 10
   and orders the output by that rating. Ties keep their loudness order:
   `{"start":120,"end":150,"score":11.42,"text":"…","llm":9}`. `CMD` is run once per window
   with the prompt on stdin and must print a reply containing `SCORE: N`, for example
@@ -33,9 +37,12 @@ and cuts vertical clips.
 - Unit tests cover ebur128 log parsing, per-second bucketing, window scoring/selection,
   JSON output (including string escaping), SRT parsing/slicing, the ffmpeg cut
   arguments, and LLM prompt building, reply parsing and ranking (with a fake model, plus a
-  stdin round trip through `cat`). Both ffmpeg commands were checked by hand with ffmpeg on
-  a synthetic test video. The `--transcript` and `--rank-cmd` paths are unit-tested only.
-  They have not been run against real whisper.cpp output or a real local model yet.
+  stdin round trip through `cat`), the whisper.cpp audio-extraction and `whisper-cli`
+  arguments, reading the SRT back from a stand-in `whisper-cli` (an `sh -c` script), and
+  the detect flag conflicts. Both ffmpeg commands in `detect` and `cut` were checked by hand
+  with ffmpeg on a synthetic test video. The `--transcript`, `--whisper-model` and
+  `--rank-cmd` paths are unit-tested only. They have not been run against real whisper.cpp
+  or a real local model yet.
 
 Needs `ffmpeg` on `PATH`. Loudness is a crude proxy: crowd noise, music or one loud
 sound effect all count as highlights. Only times in plain seconds are accepted.
@@ -52,6 +59,8 @@ vertical clips and post them.
   through `std::process::Command` and wire those functions together.
 - `src/transcript.rs`: `parse_srt` (SubRip → `Segment { start, end, text }`) and `text_in`
   (the text overlapping a time range).
+- `src/whisper.rs`: `transcribe` (ffmpeg audio extraction, then `whisper-cli -osrt`) plus the
+  pure argument builders it uses.
 - `src/rank.rs`: the `Llm` trait, `CommandLlm` (any local command, prompt on stdin), the pure
   `prompt` and `parse_score` functions, and `rank`, which scores the clips and re-sorts them.
 - Binary name: `clipper` (`cargo run -- detect vod.mp4`).
@@ -60,8 +69,9 @@ vertical clips and post them.
 
 - **M1 — loudness detection + 9:16 cut via ffmpeg (done; built and tested in CI)**
 - M2 — transcript (whisper.cpp / faster-whisper) and LLM ranking of candidate windows
-  (in progress: SRT transcript import, per-window text and LLM ranking through a local
-  command done; running Whisper from clipper and a validated real-model run still to do)
+  (in progress: SRT transcript import, per-window text, LLM ranking through a local
+  command and running whisper.cpp from clipper (`--whisper-model`) done; a validated run
+  with real whisper.cpp and a real local model still to do)
 - M3 — burned-in captions (ASS subtitles via ffmpeg), face-aware crop
 - M4 — auto-posting to YouTube Shorts (Data API) and Instagram Reels (Graph API)
 - M5 — stream ingest: yt-dlp for VODs, live Twitch/YouTube capture with rolling detection

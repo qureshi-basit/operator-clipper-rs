@@ -70,3 +70,38 @@ a stub LLM was planned, but it was not run in this session.
 **Next step.** Have clipper produce the transcript itself: run `whisper-cli … -osrt` on the
 extracted audio when `--transcript` is not given and a `--whisper-model` path is. Then do
 one real run with a small local model and record the result.
+
+## 2026-12-18 — Run whisper.cpp from `detect` (`--whisper-model`)
+
+**What changed**
+- New `src/whisper.rs`. `transcribe(video, model)` has ffmpeg write the audio track as
+  16 kHz mono `pcm_s16le` WAV into a per-process temp dir, runs
+  `whisper-cli -m MODEL -f audio.wav -osrt -of <dir>/transcript`, reads `<dir>/transcript.srt`
+  and deletes the dir. The argument builders are pure functions with their own test.
+- `clipper detect … --whisper-model MODEL.bin` is an alternative to `--transcript`. Its SRT
+  goes through the same `parse_srt`, so per-window text and `--rank-cmd` work unchanged.
+  Giving both flags is an error, and `--rank-cmd` now accepts either source.
+- A missing model file, a failing `whisper-cli` (its stderr is shown) and a `whisper-cli`
+  that exits 0 but writes no SRT are each a distinct error. 4 new tests (17 total). No crates
+  were added.
+
+**Why this step.** It was the last missing piece of M2's pipeline: `video → transcript →
+ranked windows` now runs from one command, with no manual whisper step in between.
+
+**Gotcha.** The test needs a fake `whisper-cli`. The obvious way is to write a shell script
+to a temp file, `chmod +x` it and exec it. Under `cargo test`, which runs tests on parallel
+threads, that can fail intermittently with `ETXTBSY` ("Text file busy"): another thread can
+fork while the script's write handle is still open, and Linux refuses to exec a file that
+any process holds open for writing. So `run_whisper` takes a `std::process::Command` instead
+of a binary name. Production passes `Command::new("whisper-cli")`, and the test passes
+`Command::new("sh").args(["-c", SCRIPT, "sh"])`. The trailing `"sh"` becomes `$0`, so the
+real arguments land in `$1..$7` and the script can write to `"$7.srt"`, the `-of` value plus
+whisper's own extension. Nothing is written to disk and then executed, so there is no race.
+
+**Not verified.** `whisper-cli` is not installed on this machine, and an end-to-end
+`detect --whisper-model` run with real ffmpeg and a stub `whisper-cli` on `PATH` was
+not run in this session. The ffmpeg extraction arguments are tested only as arguments.
+
+**Next step.** Install whisper.cpp with a `ggml-tiny.en` model and a small Ollama model, run
+`detect --whisper-model … --rank-cmd "ollama run …"` on a real VOD, and record the result
+and timings here. That validated run is what closes M2.

@@ -5,8 +5,9 @@ mod transcript;
 mod whisper;
 
 use std::process::{exit, Command};
+use std::time::Duration;
 
-const USAGE: &str = "usage:\n  clipper detect <video> [--window SECS] [--top N] [--transcript FILE.srt | --whisper-model MODEL.bin | --faster-whisper MODEL] [--rank-cmd CMD [--candidates K]]\n  clipper cut <video> <start_secs> <end_secs> <out.mp4>";
+const USAGE: &str = "usage:\n  clipper detect <video> [--window SECS] [--top N] [--transcript FILE.srt | --whisper-model MODEL.bin | --faster-whisper MODEL] [--rank-cmd CMD [--candidates K] [--rank-timeout SECS]]\n  clipper cut <video> <start_secs> <end_secs> <out.mp4>";
 
 /// Where `detect` gets the spoken text from.
 enum Transcript<'a> {
@@ -173,6 +174,7 @@ fn detect(
     source: Option<Transcript>,
     rank_cmd: Option<&str>,
     candidates: Option<usize>,
+    rank_timeout: Option<usize>,
 ) -> Result<String, String> {
     if rank_cmd.is_some() && source.is_none() {
         return Err(
@@ -189,8 +191,13 @@ fn detect(
         Some(k) if k < top => return Err(format!("--candidates {k} is less than --top {top}")),
         Some(k) => k,
     };
+    if rank_timeout.is_some() && rank_cmd.is_none() {
+        return Err("--rank-timeout needs --rank-cmd".into());
+    }
+    // Two minutes covers a cold model load on CPU; a hung server fails instead of hanging.
+    let timeout = Duration::from_secs(rank_timeout.unwrap_or(120) as u64);
     let mut llm = rank_cmd
-        .map(|c| rank::CommandLlm::parse(c).ok_or("--rank-cmd is empty"))
+        .map(|c| rank::CommandLlm::parse(c, timeout).ok_or("--rank-cmd is empty"))
         .transpose()?;
     // Get the transcript first so a bad path fails before the slow loudness pass.
     let segments = source
@@ -252,7 +259,7 @@ fn run(args: &[String]) -> Result<(), String> {
     match args {
         [cmd, video, rest @ ..] if cmd.as_str() == "detect" => {
             let (mut window, mut top, mut source, mut rank_cmd) = (30, 5, None, None);
-            let mut candidates = None;
+            let (mut candidates, mut rank_timeout) = (None, None);
             let mut it = rest.iter();
             while let Some(flag) = it.next() {
                 let val = it.next().ok_or(USAGE)?;
@@ -277,12 +284,21 @@ fn run(args: &[String]) -> Result<(), String> {
                     })?,
                     "--rank-cmd" => rank_cmd = Some(val.as_str()),
                     "--candidates" => candidates = Some(num()?),
+                    "--rank-timeout" => rank_timeout = Some(num()?),
                     _ => return Err(USAGE.into()),
                 }
             }
             println!(
                 "{}",
-                detect(video, window, top, source, rank_cmd, candidates)?
+                detect(
+                    video,
+                    window,
+                    top,
+                    source,
+                    rank_cmd,
+                    candidates,
+                    rank_timeout
+                )?
             );
             Ok(())
         }
@@ -393,5 +409,7 @@ some other ffmpeg line
             "detect v.mp4 --top 3 --transcript t.srt --rank-cmd cat --candidates 2",
         ));
         assert!(small.unwrap_err().contains("less than --top 3"));
+        let timeout = run(&args("detect v.mp4 --rank-timeout 5"));
+        assert_eq!(timeout.unwrap_err(), "--rank-timeout needs --rank-cmd");
     }
 }

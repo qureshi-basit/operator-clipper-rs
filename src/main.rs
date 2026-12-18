@@ -6,12 +6,15 @@ mod whisper;
 
 use std::process::{exit, Command};
 
-const USAGE: &str = "usage:\n  clipper detect <video> [--window SECS] [--top N] [--transcript FILE.srt | --whisper-model MODEL.bin] [--rank-cmd CMD]\n  clipper cut <video> <start_secs> <end_secs> <out.mp4>";
+const USAGE: &str = "usage:\n  clipper detect <video> [--window SECS] [--top N] [--transcript FILE.srt | --whisper-model MODEL.bin | --faster-whisper MODEL] [--rank-cmd CMD]\n  clipper cut <video> <start_secs> <end_secs> <out.mp4>";
 
 /// Where `detect` gets the spoken text from.
 enum Transcript<'a> {
     Srt(&'a str),
-    Whisper { model: &'a str },
+    Whisper {
+        engine: whisper::Engine,
+        model: &'a str,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -165,7 +168,9 @@ fn detect(
 ) -> Result<String, String> {
     if rank_cmd.is_some() && source.is_none() {
         return Err(
-            "--rank-cmd needs --transcript or --whisper-model: the LLM ranks what was said".into(),
+            "--rank-cmd needs --transcript, --whisper-model or --faster-whisper: \
+             the LLM ranks what was said"
+                .into(),
         );
     }
     let mut llm = rank_cmd
@@ -179,8 +184,8 @@ fn detect(
                     p,
                     std::fs::read_to_string(p).map_err(|e| format!("could not read {p}: {e}"))?,
                 ),
-                Transcript::Whisper { model } => {
-                    (whisper::WHISPER_BIN, whisper::transcribe(video, model)?)
+                Transcript::Whisper { engine, model } => {
+                    (engine.bin(), whisper::transcribe(video, engine, model)?)
                 }
             };
             transcript::parse_srt(&src).map_err(|e| format!("{name}: {e}"))
@@ -228,14 +233,23 @@ fn run(args: &[String]) -> Result<(), String> {
                 let val = it.next().ok_or(USAGE)?;
                 let num = || val.parse::<usize>().map_err(|_| USAGE.to_string());
                 let mut set_source = |s| match source.replace(s) {
-                    Some(_) => Err("give either --transcript or --whisper-model, not both"),
+                    Some(_) => {
+                        Err("give only one of --transcript, --whisper-model and --faster-whisper")
+                    }
                     None => Ok(()),
                 };
                 match flag.as_str() {
                     "--window" => window = num()?,
                     "--top" => top = num()?,
                     "--transcript" => set_source(Transcript::Srt(val))?,
-                    "--whisper-model" => set_source(Transcript::Whisper { model: val })?,
+                    "--whisper-model" => set_source(Transcript::Whisper {
+                        engine: whisper::Engine::Cpp,
+                        model: val,
+                    })?,
+                    "--faster-whisper" => set_source(Transcript::Whisper {
+                        engine: whisper::Engine::Faster,
+                        model: val,
+                    })?,
                     "--rank-cmd" => rank_cmd = Some(val.as_str()),
                     _ => return Err(USAGE.into()),
                 }
@@ -335,8 +349,12 @@ some other ffmpeg line
         let both = run(&args(
             "detect v.mp4 --transcript t.srt --whisper-model m.bin",
         ));
-        assert!(both.unwrap_err().contains("not both"));
+        assert!(both.unwrap_err().contains("only one of"));
+        let both = run(&args(
+            "detect v.mp4 --faster-whisper tiny --transcript t.srt",
+        ));
+        assert!(both.unwrap_err().contains("only one of"));
         let unranked = run(&args("detect v.mp4 --rank-cmd cat"));
-        assert!(unranked.unwrap_err().contains("--whisper-model"));
+        assert!(unranked.unwrap_err().contains("--faster-whisper"));
     }
 }

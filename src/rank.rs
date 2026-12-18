@@ -100,11 +100,6 @@ impl Llm for CommandLlm {
 /// The prompt for one window. Asks for a fixed `SCORE: N` line so the reply is parseable
 /// even when the model adds an explanation around it.
 pub fn prompt(text: &str, start: usize, end: usize) -> String {
-    let text = if text.trim().is_empty() {
-        "(no speech)"
-    } else {
-        text
-    };
     format!(
         "You pick highlights from a livestream for YouTube Shorts.\n\
          Below is the transcript of seconds {start} to {end}.\n\
@@ -139,10 +134,18 @@ pub fn parse_score(reply: &str) -> Option<u8> {
 /// The sort is stable, so equal LLM scores keep their loudness order.
 /// A reply with no score is asked again once, since sampling models stray now and then and
 /// one stray reply should not throw away a whole `--candidates` run.
+/// A window with no transcript text scores 0 without a model call: the model would only be
+/// guessing, and loud music or game audio with no talking is common in a stream's top 20.
 pub fn rank(llm: &mut impl Llm, clips: &mut [Clip]) -> Result<(), String> {
     for (i, c) in clips.iter_mut().enumerate() {
         c.loud_rank = Some(i + 1);
-        let p = prompt(c.text.as_deref().unwrap_or_default(), c.start, c.end);
+        let text = c.text.as_deref().unwrap_or_default();
+        if text.trim().is_empty() {
+            eprintln!("llm: window {}-{} has no speech, scored 0", c.start, c.end);
+            c.llm = Some(0);
+            continue;
+        }
+        let p = prompt(text, c.start, c.end);
         let mut reply = llm.complete(&p)?;
         if parse_score(&reply).is_none() {
             eprintln!(
@@ -218,7 +221,22 @@ mod tests {
         let p = prompt("no way", 120, 150);
         assert!(p.contains("seconds 120 to 150"));
         assert!(p.ends_with("Transcript:\nno way\n"));
-        assert!(prompt("  ", 0, 30).contains("(no speech)"));
+    }
+
+    #[test]
+    fn silent_windows_score_zero_without_a_model_call() {
+        // Loudest window has no speech (music), the next only whitespace; neither reaches the model.
+        let mut clips = vec![clip(0, ""), clip(60, "gg"), clip(120, " \n")];
+        clips[0].text = None;
+        let mut llm = Fake {
+            replies: vec!["SCORE: 3"],
+            prompts: Vec::new(),
+        };
+        rank(&mut llm, &mut clips).unwrap();
+        assert_eq!(llm.prompts.len(), 1);
+        assert!(llm.prompts[0].contains("Transcript:\ngg\n"));
+        let order: Vec<_> = clips.iter().map(|c| (c.start, c.llm)).collect();
+        assert_eq!(order, vec![(60, Some(3)), (0, Some(0)), (120, Some(0))]);
     }
 
     #[test]

@@ -38,7 +38,9 @@ and cuts vertical clips.
   `--rank-cmd "ollama run llama3.2"`. It is split on whitespace and run without a shell,
   so arguments cannot contain spaces. Markdown or brackets around the number
   (`**SCORE:** 7`, `SCORE: [7]`) are accepted. A reply with no 0-10 score is asked again
-  once (noted on stderr). A second miss stops the run with an error naming the window. Each ranked window also gets `"loud_rank":N`, its 1-based place in
+  once (noted on stderr). A second miss stops the run with an error naming the window. A
+  window with no transcript text (music, game audio) gets `"llm":0` without a model call,
+  noted on stderr as `has no speech`. Each ranked window also gets `"loud_rank":N`, its 1-based place in
   loudness order before the LLM reordered it, so a pick whose `loud_rank` is above `--top`
   is one loudness alone would have dropped. A line like `llm: rated 5 windows in 3.2s` goes
   to stderr, so stdout stays pure JSON.
@@ -55,7 +57,7 @@ and cuts vertical clips.
 - Unit tests cover ebur128 log parsing, per-second bucketing, window scoring/selection,
   JSON output (including string escaping), SRT parsing/slicing, the ffmpeg cut
   arguments, and LLM prompt building, reply parsing (including Markdown-decorated scores),
-  ranking and the one-retry rule (with a fake model, plus a
+  ranking, the one-retry rule and the no-speech skip (with a fake model, plus a
   stdin round trip through `cat`, a `sleep` killed by the per-call timeout, and a 1 MB reply
   read without deadlocking on the pipe), the audio-extraction, `whisper-cli` and
   `whisper-ctranslate2` arguments, reading the SRT back from a stand-in for each engine (an
@@ -106,7 +108,8 @@ vertical clips and post them.
 - M2 — transcript (whisper.cpp / faster-whisper) and LLM ranking of candidate windows
   (in progress: SRT transcript import, per-window text, LLM ranking through a local
   command, a wider LLM candidate pool (`--candidates`), per-window `loud_rank` and LLM
-  timing for measuring the ranker, tolerant score parsing with one retry per window, a
+  timing for measuring the ranker, tolerant score parsing with one retry per window, no
+  model call for windows without speech, a
   per-call model timeout (`--rank-timeout`), running whisper.cpp (`--whisper-model`) or faster-whisper (`--faster-whisper`)
   from clipper, and an end-to-end test of the whole pipeline with real ffmpeg and stand-in
   models done, plus an opt-in real-model test (`tests/real_models.rs`) that turns that run into

@@ -61,8 +61,16 @@ and cuts vertical clips.
   quieter window the LLM prefers is the one kept), `--whisper-model` with a stand-in
   `whisper-cli` on `PATH`, `--faster-whisper` with a stand-in `whisper-ctranslate2` (both
   must give the same output as the SRT run), and that `cut` writes 1080x1920. It skips when
-  ffmpeg is missing; CI installs ffmpeg so it runs there. It has not been run against real
-  whisper.cpp, real faster-whisper or a real local model yet.
+  ffmpeg is missing; CI installs ffmpeg so it runs there.
+- An opt-in test (`tests/real_models.rs`) runs `detect` with a real ranker. It skips unless
+  `CLIPPER_REAL_RANK_CMD` is set:
+  `CLIPPER_REAL_RANK_CMD="ollama run llama3.2:3b" cargo test --test real_models -- --nocapture`.
+  On the synthetic video, the model must rate a hype line in the *quieter* window above a
+  filler line in the louder one. Add `CLIPPER_REAL_VOD=vod.mp4` and
+  `CLIPPER_REAL_SOURCE="--faster-whisper tiny.en"` (or `--whisper-model …`, `--transcript …`)
+  to run `--top 5 --candidates 20` on a real VOD instead. That mode checks the output shape and
+  prints the timing and how many picks came from outside the loudness top 5. Neither mode has
+  been run against a real model or Whisper engine yet.
 
 Needs `ffmpeg` on `PATH`. Loudness is a crude proxy: crowd noise, music or one loud
 sound effect all count as highlights. Only times in plain seconds are accepted.
@@ -94,7 +102,8 @@ vertical clips and post them.
   command, a wider LLM candidate pool (`--candidates`), per-window `loud_rank` and LLM
   timing for measuring the ranker, running whisper.cpp (`--whisper-model`) or faster-whisper (`--faster-whisper`)
   from clipper, and an end-to-end test of the whole pipeline with real ffmpeg and stand-in
-  models done; a validated run with a real Whisper engine and a real local model still to do)
+  models done, plus an opt-in real-model test (`tests/real_models.rs`) that turns that run into
+  one command; actually running it with a real Whisper engine and a real local model is still to do)
 - M3 — burned-in captions (ASS subtitles via ffmpeg), face-aware crop
 - M4 — auto-posting to YouTube Shorts (Data API) and Instagram Reels (Graph API)
 - M5 — stream ingest: yt-dlp for VODs, live Twitch/YouTube capture with rolling detection

@@ -255,3 +255,47 @@ local model.
 run `detect --faster-whisper tiny.en --rank-cmd "ollama run …" --top 5 --candidates 20` on a
 real VOD. Record the stderr timing line and the count of picks with `loud_rank > 5`. That
 validated run closes M2.
+
+## 2026-12-18 — Opt-in real-model test (`tests/real_models.rs`)
+
+**What changed**
+- New `tests/real_models.rs`. It does nothing unless `CLIPPER_REAL_RANK_CMD` is set, so CI
+  and plain `cargo test` never need a model. With it set
+  (`CLIPPER_REAL_RANK_CMD="ollama run llama3.2:3b" cargo test --test real_models -- --nocapture`),
+  it runs the built `clipper detect` on the synthetic video with an SRT that puts a hype line
+  ("360 no-scope … chat is going insane") in the *quieter* window and filler ("adjust my
+  audio settings") in the louder one. It asserts that the model scores the hype line higher
+  and that the top pick has `loud_rank: 2`.
+- With `CLIPPER_REAL_VOD` and `CLIPPER_REAL_SOURCE` (for example `--faster-whisper tiny.en`) it
+  runs the planned `--top 5 --candidates 20` on a real VOD instead. It checks that every
+  window has `llm` ≤ 10 and a `loud_rank`, and that at least one window got transcript text.
+  It prints the stderr timing line and the count of picks with `loud_rank > 5`.
+- The e2e helpers (`clipper`, `stdout_ok`, `make_video`, `ffmpeg_available`) moved to
+  `tests/common/mod.rs` so both test binaries share them. One new unit test covers the small
+  JSON number reader (20 tests). No crates were added.
+
+**Why this step.** The only open M2 item is the real run, and every entry so far ended with
+"run it by hand and write down the numbers". A manual recipe drifts and checks nothing. Now
+the run is one command with assertions, and its numbers come out in the same form every time.
+The synthetic case puts the hype line in the quieter window on purpose: a model that just
+echoed loudness, or a parser that read the wrong number, cannot pass it.
+
+**Gotcha.** Sharing helpers between integration tests has two traps. `tests/common.rs` is
+compiled as its own test binary, so `cargo test` prints an extra empty "running 0 tests"
+block for it. `tests/common/mod.rs` is not a test target, and each test file pulls it in with
+`mod common;`. Second, every test binary compiles that module separately, so a helper that one
+binary does not call is dead code *in that binary*. `pub` does not help, because the test
+file is the crate root, and under `clippy -D warnings` that fails the build. The usual fix is a
+blanket `#![allow(dead_code)]` on the module. I added one by reflex, then removed it after
+clippy passed without it, because both binaries call all four helpers today. A blanket allow
+would also hide a helper that *every* binary stopped using.
+
+**Not verified.** The test was *not* run against a real model. `llama3.2:3b` is installed
+locally under Ollama, but running `ollama` (directly or through `cargo test` with the env var
+set) needed approval this unattended session did not have. No Whisper engine is installed.
+Plain `cargo test` passes, and in it the real-model test skips.
+
+**Next step.** Run
+`CLIPPER_REAL_RANK_CMD="ollama run llama3.2:3b" cargo test --test real_models -- --nocapture`
+and record the timing line and both scores here. Then install `whisper-ctranslate2`, run the
+VOD mode on a real stream VOD, and record the `loud_rank > 5` count. That closes M2.

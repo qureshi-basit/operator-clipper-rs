@@ -180,3 +180,38 @@ openai-whisper-compatible CLI, but they are checked only against a stand-in.
 **Next step.** On a machine with `pip install whisper-ctranslate2` and a small Ollama model,
 run `detect --faster-whisper tiny.en --rank-cmd "ollama run …"` on a real VOD, and record the
 output and timings here. That validated run closes M2.
+
+## 2026-12-18 — Wider LLM candidate pool (`--candidates`)
+
+**What changed**
+- New `clipper detect … --rank-cmd CMD --candidates K`. `detect` takes the `K` loudest
+  non-overlapping windows, has the LLM rate all of them, then keeps the best `--top N`.
+  Without the flag `K = N` and the output is byte-for-byte the same as before.
+- `--candidates` without `--rank-cmd`, or with `K < N`, is an error. Both checks run before
+  the transcript is read or ffmpeg starts. Unit assertions cover them.
+- `tests/e2e.rs` runs `--top 1 --candidates 2` with real ffmpeg and the stand-in LLM. The
+  single window that comes out is the *quieter* one, which plain `--top 1` drops. No crates
+  were added (18 tests).
+
+**Why this step.** Until now the LLM ranked only the N windows loudness had already picked.
+It could reorder them but never change which ones were picked, so the "LLM ranking" half
+of M2 could not save a funny moment that was not loud. A real-model run of the old code
+would have measured that limit and not much else. With a wider pool, the real run that
+closes M2 can test whether the model's picks beat loudness alone.
+
+**Gotcha.** Taking the top K and cutting back to N after ranking keeps the no-LLM path
+correct for free, because of how the greedy picker works. It takes windows in score order
+and skips any that overlap an earlier pick, so the first N picks from a pool of K are
+exactly the N picks you get when asking for N. `truncate(top)` is therefore a no-op change
+for plain `detect`, and the e2e test's unchanged `--top 2` output confirms it. A picker
+that rebalanced or spread windows across the video would not have this property, and the
+pool would quietly change unranked results.
+
+**Not verified.** Still no run with a real Whisper engine or a real local model. Neither
+`whisper-cli` nor `whisper-ctranslate2` is installed here, and listing Ollama models needed
+approval this unattended session did not have.
+
+**Next step.** On a machine with `whisper-ctranslate2` and a small Ollama model, run
+`detect --faster-whisper tiny.en --rank-cmd "ollama run …" --top 5 --candidates 20` on a
+real VOD. Record the output, the timings, and how many of the 5 picks came from outside the
+loudness top 5. That validated run closes M2.

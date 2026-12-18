@@ -127,6 +127,9 @@ fn detect_rank_and_cut_end_to_end() {
         .status()
         .unwrap()
         .success());
+    // --save-transcript keeps the engine's SRT, and feeding it back with --transcript (no
+    // engine on PATH this time) gives the same ranking: transcribe once, re-rank many times.
+    let saved = dir.join("saved.srt");
     let faster_args = [
         "detect",
         video,
@@ -134,12 +137,18 @@ fn detect_rank_and_cut_end_to_end() {
         "5",
         "--top",
         "2",
+        "--save-transcript",
+        saved.to_str().unwrap(),
         "--faster-whisper",
         "tiny.en",
         "--rank-cmd",
         &rank_cmd,
     ];
     assert_eq!(stdout_ok(clipper(&faster_args, Some(&path))), ranked);
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), SRT);
+    let mut reuse_args = srt_args.to_vec();
+    reuse_args[7] = saved.to_str().unwrap();
+    assert_eq!(stdout_ok(clipper(&reuse_args, None)), ranked);
 
     // cut: the clip comes out as 1080x1920.
     let out = dir.join("clip.mp4");

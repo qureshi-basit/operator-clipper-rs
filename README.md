@@ -8,7 +8,7 @@ and cuts vertical clips.
 
 ## What works today
 
-- `clipper detect <video> [--window SECS] [--top N] [--transcript FILE.srt | --whisper-model MODEL.bin | --faster-whisper MODEL] [--rank-cmd CMD [--candidates K] [--rank-timeout SECS]]` (defaults: 30 s windows, top 5)
+- `clipper detect <video> [--window SECS] [--top N] [--transcript FILE.srt | --whisper-model MODEL.bin | --faster-whisper MODEL [--save-transcript FILE.srt]] [--rank-cmd CMD [--candidates K] [--rank-timeout SECS]]` (defaults: 30 s windows, top 5)
   runs `ffmpeg -af ebur128=framelog=info`, parses momentary loudness (M) from the log,
   keeps the loudest value per second and scores every window as
   *mean loudness − median loudness of the whole video* (LU). It prints the top N
@@ -31,6 +31,10 @@ and cuts vertical clips.
   CTranslate2 model directory, so it is not checked up front. Needs `whisper-ctranslate2` on
   `PATH` (`pip install whisper-ctranslate2`). Only one of `--transcript`, `--whisper-model`
   and `--faster-whisper` may be given.
+- `--save-transcript FILE.srt` (needs `--whisper-model` or `--faster-whisper`) keeps the SRT
+  the engine wrote. Later runs can pass it as `--transcript FILE.srt`, so trying another
+  `--rank-cmd` or `--candidates` on a long VOD does not transcribe it again. The file is
+  written before it is parsed, so an SRT the parser rejects is still there to look at.
 - `--rank-cmd CMD` (needs one of the three transcript flags) asks a local LLM to rate each window from 0 to 10
   and orders the output by that rating. Ties keep their loudness order:
   `{"start":120,"end":150,"score":11.42,"text":"…","llm":9,"loud_rank":2}`. `CMD` is run once per window
@@ -68,7 +72,8 @@ and cuts vertical clips.
   are checked), `--top 1 --candidates 2` (the
   quieter window the LLM prefers is the one kept), `--whisper-model` with a stand-in
   `whisper-cli` on `PATH`, `--faster-whisper` with a stand-in `whisper-ctranslate2` (both
-  must give the same output as the SRT run), and that `cut` writes 1080x1920. It skips when
+  must give the same output as the SRT run), `--save-transcript` (the saved SRT, fed back
+  through `--transcript`, gives the same ranking), and that `cut` writes 1080x1920. It skips when
   ffmpeg is missing; CI installs ffmpeg so it runs there.
 - An opt-in test (`tests/real_models.rs`) runs `detect` with a real ranker. It skips unless
   `CLIPPER_REAL_RANK_CMD` is set:
@@ -111,7 +116,7 @@ vertical clips and post them.
   timing for measuring the ranker, tolerant score parsing with one retry per window, no
   model call for windows without speech, a
   per-call model timeout (`--rank-timeout`), running whisper.cpp (`--whisper-model`) or faster-whisper (`--faster-whisper`)
-  from clipper, and an end-to-end test of the whole pipeline with real ffmpeg and stand-in
+  from clipper, keeping that transcript for re-ranking runs (`--save-transcript`), and an end-to-end test of the whole pipeline with real ffmpeg and stand-in
   models done, plus an opt-in real-model test (`tests/real_models.rs`) that turns that run into
   one command; actually running it with a real Whisper engine and a real local model is still to do)
 - M3 — burned-in captions (ASS subtitles via ffmpeg), face-aware crop

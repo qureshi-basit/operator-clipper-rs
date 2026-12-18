@@ -409,3 +409,45 @@ measured.
 `CLIPPER_REAL_RANK_CMD="ollama run llama3.2:3b" cargo test --test real_models -- --nocapture`,
 record the timing line and both scores, then run the real-VOD mode with `whisper-ctranslate2`
 and count the `has no speech` lines next to the `loud_rank > 5` count. That closes M2.
+
+## 2026-12-18 — Keep the Whisper transcript for re-ranking (`--save-transcript`)
+
+**What changed**
+- New `clipper detect … --whisper-model M | --faster-whisper M --save-transcript FILE.srt`.
+  It writes the SRT the engine produced to `FILE.srt`, and later runs read it back with
+  `--transcript FILE.srt`. Without the flag nothing changes.
+- The path is stored on the `Transcript::Whisper` variant, not passed as a new `detect`
+  argument. The flag can come before or after the engine flag. Using it with `--transcript` or
+  with no source is an error, raised before ffmpeg starts.
+- The SRT is written *before* `parse_srt` runs, so a transcript the parser rejects stays on
+  disk to inspect instead of disappearing with the temp dir.
+- Tests: the flag-conflict unit test covers both misuse cases. `tests/e2e.rs` saves the
+  stand-in `whisper-ctranslate2` SRT and checks it byte for byte. It then runs `--transcript`
+  on the saved file with no engine on `PATH`, and that run must give the same ranked JSON.
+  Still 20 unit tests plus the e2e test. No crates were added.
+
+**Why this step.** The run that closes M2 is `--top 5 --candidates 20` on a real VOD, and the
+next thing after it is comparing models and pool sizes. On a multi-hour VOD the Whisper pass
+is by far the slowest stage, and before this change every ranking experiment paid for it
+again, because the transcript lived only in a temp dir that `detect` deletes. Now you
+transcribe once and can re-rank as many times as you like. The real-model run itself was
+refused approval again in this unattended session (`cargo test` with `CLIPPER_REAL_RANK_CMD`
+set). So this step makes that run cheaper to repeat once it happens.
+
+**Gotcha.** The natural way to add the flag was an eighth parameter on `detect`. That is
+exactly where clippy's `too_many_arguments` lint (default limit 7) fails a `-D warnings`
+build. The lint pointed at the better design anyway. A save path only means something for a
+transcript clipper made itself, so it belongs on the `Whisper` variant and not next to
+`--transcript`. Once it is a field there, "`--save-transcript` with `--transcript`" can't be
+represented inside `detect`, and only the flag parser has to reject it. One catch: the field
+has to be filled *after* the flag loop. If it were set when `--save-transcript` is parsed, it
+would depend on whether the engine flag had come first.
+
+**Not verified.** Still no run against a real model or a real Whisper engine. The saved file
+is checked only with a stand-in engine.
+
+**Next step.** Unchanged: run
+`CLIPPER_REAL_RANK_CMD="ollama run llama3.2:3b" cargo test --test real_models -- --nocapture`
+and record the timing line and both scores. Then run the real-VOD mode once with
+`--faster-whisper tiny.en --save-transcript vod.srt`, and re-run it from `vod.srt` to compare
+`--candidates` sizes. That closes M2.

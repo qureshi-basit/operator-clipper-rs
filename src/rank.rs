@@ -96,9 +96,12 @@ pub fn parse_score(reply: &str) -> Option<u8> {
 }
 
 /// Scores every clip with the model, then orders clips by that score, highest first.
+/// `clips` must arrive in loudness order: each gets its 1-based `loud_rank` before the
+/// sort, so the output shows which picks the LLM pulled up from lower down.
 /// The sort is stable, so equal LLM scores keep their loudness order.
 pub fn rank(llm: &mut impl Llm, clips: &mut [Clip]) -> Result<(), String> {
-    for c in clips.iter_mut() {
+    for (i, c) in clips.iter_mut().enumerate() {
+        c.loud_rank = Some(i + 1);
         let p = prompt(c.text.as_deref().unwrap_or_default(), c.start, c.end);
         let reply = llm.complete(&p)?;
         // An unparseable reply is an error, not a silent 0, so a misconfigured model shows up.
@@ -140,6 +143,7 @@ mod tests {
             score: 1.0,
             text: Some(text.into()),
             llm: None,
+            loud_rank: None,
         }
     }
 
@@ -171,8 +175,18 @@ mod tests {
             prompts: Vec::new(),
         };
         rank(&mut llm, &mut clips).unwrap();
-        let order: Vec<_> = clips.iter().map(|c| (c.start, c.llm)).collect();
-        assert_eq!(order, vec![(60, Some(9)), (0, Some(4)), (120, Some(4))]);
+        let order: Vec<_> = clips
+            .iter()
+            .map(|c| (c.start, c.llm, c.loud_rank))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                (60, Some(9), Some(2)),
+                (0, Some(4), Some(1)),
+                (120, Some(4), Some(3))
+            ]
+        );
         assert!(llm.prompts[1].contains("Transcript:\nb\n"));
     }
 

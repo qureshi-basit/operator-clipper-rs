@@ -215,3 +215,43 @@ approval this unattended session did not have.
 `detect --faster-whisper tiny.en --rank-cmd "ollama run …" --top 5 --candidates 20` on a
 real VOD. Record the output, the timings, and how many of the 5 picks came from outside the
 loudness top 5. That validated run closes M2.
+
+## 2026-12-18 — Measure the ranker: `loud_rank` and LLM timing
+
+**What changed**
+- `Clip` has a new `loud_rank` field. `rank::rank` sets it to each window's 1-based place in
+  loudness order *before* it re-sorts by LLM score, and `to_json` prints it as
+  `"loud_rank":N` after `"llm"`. Without `--rank-cmd` the output is byte-for-byte the same as
+  before.
+- `detect` times the ranking stage and prints `llm: rated K windows in X.Xs` to stderr. It
+  stays off stdout, so `clipper detect … | jq` still gets clean JSON.
+- Tests: the fake-model ranking test now asserts `loud_rank` survives the stable sort, the
+  JSON test covers the new field, and `tests/e2e.rs` checks that the stand-in LLM's top pick
+  carries `"loud_rank":2` and that the timing line is on stderr. No crates were added
+  (18 tests).
+
+**Why this step.** The only open M2 item is a real run with a Whisper engine and a local
+model, and the last entry said what to record from it: timings, and how many of the top 5
+came from outside the loudness top 5. Before this change the second number had to be
+worked out by hand, by running `detect` twice and diffing the windows. Now it is a
+`jq '[.[] | select(.loud_rank > 5)] | length'` over one run. The real run is still not
+possible here (no Whisper engine is installed, and listing Ollama models needed approval
+this unattended session did not have), so this step makes that run cheap to read once it
+happens.
+
+**Gotcha.** `loud_rank` is *not* "the Nth loudest window". `top_windows` scores every
+start second, so the second-loudest raw window is almost always the loudest one shifted by
+one second, and the greedy picker skips it because it overlaps. The pool `rank` receives
+holds only non-overlapping picks, so `loud_rank: 2` means "the second window loudness would
+have picked". That is the right number for "would loudness alone have kept this?", but only
+because the rank is taken from the pool's order, not from the raw candidate list. Numbering
+before the greedy pass would have produced ranks like 1, 7, 13 that look meaningful and
+are not.
+
+**Not verified.** Still no run with real whisper.cpp, real `whisper-ctranslate2` or a real
+local model.
+
+**Next step.** Unchanged: on a machine with `whisper-ctranslate2` and a small Ollama model,
+run `detect --faster-whisper tiny.en --rank-cmd "ollama run …" --top 5 --candidates 20` on a
+real VOD. Record the stderr timing line and the count of picks with `loud_rank > 5`. That
+validated run closes M2.

@@ -7,7 +7,7 @@ mod whisper;
 use std::process::{exit, Command};
 use std::time::Duration;
 
-const USAGE: &str = "usage:\n  clipper detect <video> [--window SECS] [--top N] [--transcript FILE.srt | --whisper-model MODEL.bin | --faster-whisper MODEL] [--rank-cmd CMD [--candidates K] [--rank-timeout SECS]]\n  clipper cut <video> <start_secs> <end_secs> <out.mp4>";
+const USAGE: &str = "usage:\n  clipper detect <video> [--window SECS] [--top N] [--transcript FILE.srt | --whisper-model MODEL.bin | --faster-whisper MODEL [--save-transcript FILE.srt]] [--rank-cmd CMD [--candidates K] [--rank-timeout SECS]]\n  clipper cut <video> <start_secs> <end_secs> <out.mp4>";
 
 /// Where `detect` gets the spoken text from.
 enum Transcript<'a> {
@@ -15,6 +15,8 @@ enum Transcript<'a> {
     Whisper {
         engine: whisper::Engine,
         model: &'a str,
+        /// `--save-transcript`: where to keep the SRT, so later runs can pass `--transcript`.
+        save: Option<&'a str>,
     },
 }
 
@@ -207,8 +209,17 @@ fn detect(
                     p,
                     std::fs::read_to_string(p).map_err(|e| format!("could not read {p}: {e}"))?,
                 ),
-                Transcript::Whisper { engine, model } => {
-                    (engine.bin(), whisper::transcribe(video, engine, model)?)
+                Transcript::Whisper {
+                    engine,
+                    model,
+                    save,
+                } => {
+                    let srt = whisper::transcribe(video, engine, model)?;
+                    // Saved before parsing, so an SRT the parser rejects is still there to inspect.
+                    if let Some(p) = save {
+                        std::fs::write(p, &srt).map_err(|e| format!("could not write {p}: {e}"))?;
+                    }
+                    (engine.bin(), srt)
                 }
             };
             transcript::parse_srt(&src).map_err(|e| format!("{name}: {e}"))
@@ -259,7 +270,7 @@ fn run(args: &[String]) -> Result<(), String> {
     match args {
         [cmd, video, rest @ ..] if cmd.as_str() == "detect" => {
             let (mut window, mut top, mut source, mut rank_cmd) = (30, 5, None, None);
-            let (mut candidates, mut rank_timeout) = (None, None);
+            let (mut candidates, mut rank_timeout, mut save_to) = (None, None, None);
             let mut it = rest.iter();
             while let Some(flag) = it.next() {
                 let val = it.next().ok_or(USAGE)?;
@@ -277,15 +288,31 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--whisper-model" => set_source(Transcript::Whisper {
                         engine: whisper::Engine::Cpp,
                         model: val,
+                        save: None,
                     })?,
                     "--faster-whisper" => set_source(Transcript::Whisper {
                         engine: whisper::Engine::Faster,
                         model: val,
+                        save: None,
                     })?,
+                    "--save-transcript" => save_to = Some(val.as_str()),
                     "--rank-cmd" => rank_cmd = Some(val.as_str()),
                     "--candidates" => candidates = Some(num()?),
                     "--rank-timeout" => rank_timeout = Some(num()?),
                     _ => return Err(USAGE.into()),
+                }
+            }
+            // Attached after the loop so the flag may come before or after the engine flag.
+            if save_to.is_some() {
+                match &mut source {
+                    Some(Transcript::Whisper { save, .. }) => *save = save_to,
+                    _ => {
+                        return Err(
+                            "--save-transcript needs --whisper-model or --faster-whisper: \
+                                    it keeps the transcript they make"
+                                .into(),
+                        )
+                    }
                 }
             }
             println!(
@@ -411,5 +438,14 @@ some other ffmpeg line
         assert!(small.unwrap_err().contains("less than --top 3"));
         let timeout = run(&args("detect v.mp4 --rank-timeout 5"));
         assert_eq!(timeout.unwrap_err(), "--rank-timeout needs --rank-cmd");
+        // Saving only makes sense for a transcript clipper made itself.
+        for cmd in [
+            "detect v.mp4 --save-transcript out.srt",
+            "detect v.mp4 --transcript t.srt --save-transcript out.srt",
+        ] {
+            assert!(run(&args(cmd))
+                .unwrap_err()
+                .contains("--save-transcript needs"));
+        }
     }
 }

@@ -490,3 +490,40 @@ check. A window that is only such text would be scored 0, which is rare and not 
 and record the timing line and both scores. Then run the real-VOD mode with
 `--faster-whisper tiny.en --save-transcript vod.srt`, and count the `has no speech` lines
 next to the `loud_rank > 5` count. That closes M2.
+
+## 2026-12-18 — Read JSON scores (`ollama run --format json`)
+
+**What changed**
+- `rank::parse_score` now reads `{"score": 7}` and `{"SCORE" : "4"}` as well as `SCORE: 7`.
+  It takes the last `score` whose next non-decoration character is `:`. Quotes, Markdown,
+  brackets and whitespace count as decoration.
+- That rule also stops `scores` from matching. An echoed `filler scores: low` after the
+  real answer no longer hides it.
+- README: `--rank-cmd "ollama run llama3.2 --format json"` is documented as the way to get a
+  reply that is always machine-readable.
+- Tests: four new `parse_score` cases (JSON, quoted number, out-of-range JSON, the `scores`
+  echo). Still 21 unit tests plus the e2e test. No crates were added.
+
+**Why this step.** The run that closes M2 (`ollama run llama3.2:3b`) was refused approval
+again in this unattended session. The biggest risk to that run is the model wandering off the
+`SCORE: N` format: two misses in a row stop a 20-window `--candidates` run. Asking nicely
+in the prompt and retrying once are both best-effort. Ollama's `--format json` makes the
+model emit JSON, so the format is enforced while it generates instead of hoped for. The
+parser was the only thing standing in the way, because `"score": 7` has a quote between the
+key and the colon, so `rfind("score:")` never matched it.
+
+**Gotcha.** Widening `rfind("score:")` to `rfind("score")` looks like the obvious fix, and it
+is wrong: the prompt itself says "filler scores low", and models echo it. Then the last
+`score` is inside `scores`, and the real answer before it is lost. The fix is to search
+from the end for a `score` that is actually used as a key (only decoration, then `:`), and
+that is what `rmatch_indices` + `find_map` does in one expression. Also, JSON allows
+whitespace *before* the colon (`"score" : 4`), which the first draft did not, and a test
+case caught it.
+
+**Not verified.** Still no run against a real model or Whisper engine. The JSON shapes come
+from what JSON mode can emit. They were not captured from a real Ollama reply.
+
+**Next step.** Unchanged: run
+`CLIPPER_REAL_RANK_CMD="ollama run llama3.2:3b --format json" cargo test --test real_models -- --nocapture`
+and record the timing line and both scores. Then run the real-VOD mode with
+`--faster-whisper tiny.en --save-transcript vod.srt`. That closes M2.

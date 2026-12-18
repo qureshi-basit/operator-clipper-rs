@@ -141,3 +141,42 @@ in this unattended session.
 **Next step.** Install whisper.cpp with `ggml-tiny.en` and pull a small Ollama model, run
 `detect --whisper-model … --rank-cmd "ollama run …"` on a real VOD, and record the output and
 timings here to close M2.
+
+## 2026-12-18 — faster-whisper as a second transcript engine (`--faster-whisper`)
+
+**What changed**
+- `src/whisper.rs` has a new `Engine` enum (`Cpp`, `Faster`) in place of the old
+  `WHISPER_BIN` constant. `Engine::args(model, wav, dir)` returns the CLI arguments and the
+  path of the SRT that engine will write. `transcribe` and `run_whisper` take the engine and
+  are otherwise the same code path for both engines.
+- New `clipper detect … --faster-whisper MODEL` runs
+  `whisper-ctranslate2 audio.wav --model MODEL --output_format srt --output_dir <tmp>`. The
+  three transcript flags are mutually exclusive, and `--rank-cmd` accepts any of them.
+- Tests: unit assertions for the faster-whisper arguments and SRT path, a stand-in engine
+  read back through `sh -c`, the new flag conflict, and a stand-in `whisper-ctranslate2` on
+  `PATH` in `tests/e2e.rs`. Its output must match the `--transcript` run byte for byte.
+  Still 18 tests (new assertions went into the existing ones). No crates were added.
+
+**Why this step.** M2's title names both whisper.cpp and faster-whisper, and only the first
+was wired in. faster-whisper is the one many people already have through pip, and it runs
+well on CPU, so it widens who can do the real-model run that closes M2. The real run itself
+was not possible here: neither engine is installed and checking local tools needed approval
+this unattended session did not have.
+
+**Gotcha.** The two CLIs disagree on where the output goes. whisper.cpp's `-of` takes a path
+*without* extension and appends `.srt`. whisper-ctranslate2 (like openai-whisper's CLI) takes
+an `--output_dir` and names the file after the *input*, so `audio.wav` becomes `audio.srt`.
+Hard-coding either rule in the reader breaks the other engine with a confusing
+"wrote no transcript.srt" error. So `Engine::args` returns the SRT path together with the
+arguments, and the naming rule lives next to the flag that causes it. Second trap: the
+whisper.cpp path checks up front that the model *file* exists. faster-whisper models are
+usually names like `tiny.en` that are downloaded on first use, so that check would reject
+every valid call. It now applies only to `Engine::Cpp`.
+
+**Not verified.** No run with real whisper.cpp, real `whisper-ctranslate2` or a real local
+model. The `whisper-ctranslate2` argument names and output naming follow its documented
+openai-whisper-compatible CLI, but they are checked only against a stand-in.
+
+**Next step.** On a machine with `pip install whisper-ctranslate2` and a small Ollama model,
+run `detect --faster-whisper tiny.en --rank-cmd "ollama run …"` on a real VOD, and record the
+output and timings here. That validated run closes M2.

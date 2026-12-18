@@ -1,5 +1,5 @@
 //! End-to-end: runs the built `clipper` binary with real ffmpeg on a synthetic video, with a
-//! stand-in LLM and a stand-in `whisper-cli`. Skips (with a message) when ffmpeg is missing.
+//! stand-in LLM and stand-in `whisper-cli` / `whisper-ctranslate2`. Skips (with a message) when ffmpeg is missing.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -137,6 +137,35 @@ fn detect_rank_and_cut_end_to_end() {
         &rank_cmd,
     ];
     assert_eq!(stdout_ok(clipper(&whisper_args, Some(&path))), ranked);
+
+    // --faster-whisper: the stand-in whisper-ctranslate2 gets the WAV as $1 and writes
+    // <wav stem>.srt into --output_dir ($7), like the real CLI.
+    let stub = dir.join("bin/whisper-ctranslate2");
+    let script = format!(
+        "#!/bin/sh\ntest -s \"$1\" || {{ echo 'no wav' >&2; exit 3; }}\n\
+         cp '{}' \"$7/$(basename \"$1\" .wav).srt\"\n",
+        srt.display()
+    );
+    std::fs::write(&stub, script).unwrap();
+    assert!(Command::new("chmod")
+        .arg("+x")
+        .arg(&stub)
+        .status()
+        .unwrap()
+        .success());
+    let faster_args = [
+        "detect",
+        video,
+        "--window",
+        "5",
+        "--top",
+        "2",
+        "--faster-whisper",
+        "tiny.en",
+        "--rank-cmd",
+        &rank_cmd,
+    ];
+    assert_eq!(stdout_ok(clipper(&faster_args, Some(&path))), ranked);
 
     // cut: the clip comes out as 1080x1920.
     let out = dir.join("clip.mp4");

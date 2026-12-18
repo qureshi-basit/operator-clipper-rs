@@ -1,12 +1,52 @@
-//! Makes the transcript with whisper.cpp when no SRT file is given: ffmpeg extracts the
-//! audio, `whisper-cli` writes SubRip, and the result feeds the same `parse_srt` path as
-//! `--transcript`.
+//! Makes the transcript when no SRT file is given: ffmpeg extracts the audio, a Whisper CLI
+//! (whisper.cpp or faster-whisper) writes SubRip, and the result feeds the same `parse_srt`
+//! path as `--transcript`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The whisper.cpp CLI (called `main` in releases before 1.7.4).
-pub const WHISPER_BIN: &str = "whisper-cli";
+/// Which Whisper implementation writes the SRT.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Engine {
+    /// whisper.cpp's `whisper-cli` (called `main` before 1.7.4); the model is a ggml file.
+    Cpp,
+    /// faster-whisper through the `whisper-ctranslate2` CLI; the model is a name such as
+    /// `tiny.en` (downloaded on first use) or a local CTranslate2 model directory.
+    Faster,
+}
+
+impl Engine {
+    pub fn bin(self) -> &'static str {
+        match self {
+            Engine::Cpp => "whisper-cli",
+            Engine::Faster => "whisper-ctranslate2",
+        }
+    }
+
+    /// The engine's args for transcribing `wav` into `dir`, and the SRT path it will write.
+    pub fn args(self, model: &str, wav: &Path, dir: &Path) -> (Vec<String>, PathBuf) {
+        match self {
+            Engine::Cpp => {
+                let base = dir.join("transcript");
+                (whisper_args(model, wav, &base), base.with_extension("srt"))
+            }
+            Engine::Faster => {
+                let args = vec![
+                    wav.to_string_lossy().into_owned(),
+                    "--model".into(),
+                    model.into(),
+                    "--output_format".into(),
+                    "srt".into(),
+                    "--output_dir".into(),
+                    dir.to_string_lossy().into_owned(),
+                ];
+                // Like openai-whisper's CLI, it names the output after the input file.
+                let stem = wav.file_stem().unwrap_or_default();
+                (args, dir.join(stem).with_extension("srt"))
+            }
+        }
+    }
+}
 
 /// ffmpeg args that write the audio track as 16 kHz mono 16-bit WAV, the input whisper.cpp
 /// expects.
@@ -47,29 +87,35 @@ pub fn whisper_args(model: &str, wav: &Path, out_base: &Path) -> Vec<String> {
     ]
 }
 
-/// Runs `cmd` (whisper-cli, or a stand-in in tests) on `wav` and returns the SRT it wrote
-/// into `dir`.
-fn run_whisper(mut cmd: Command, model: &str, wav: &Path, dir: &Path) -> Result<String, String> {
-    let base = dir.join("transcript");
+/// Runs `cmd` (the engine's CLI, or a stand-in in tests) on `wav` and returns the SRT it
+/// wrote into `dir`.
+fn run_whisper(
+    mut cmd: Command,
+    engine: Engine,
+    model: &str,
+    wav: &Path,
+    dir: &Path,
+) -> Result<String, String> {
+    let bin = engine.bin();
+    let (args, srt) = engine.args(model, wav, dir);
     let out = cmd
-        .args(whisper_args(model, wav, &base))
+        .args(args)
         .output()
-        .map_err(|e| format!("could not run {WHISPER_BIN}: {e}"))?;
+        .map_err(|e| format!("could not run {bin}: {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "{WHISPER_BIN} failed:\n{}",
+            "{bin} failed:\n{}",
             String::from_utf8_lossy(&out.stderr)
         ));
     }
-    let srt = base.with_extension("srt");
-    std::fs::read_to_string(&srt)
-        .map_err(|e| format!("{WHISPER_BIN} wrote no {}: {e}", srt.display()))
+    std::fs::read_to_string(&srt).map_err(|e| format!("{bin} wrote no {}: {e}", srt.display()))
 }
 
-/// Transcribes `video` with the whisper.cpp model at `model` and returns SubRip text.
-pub fn transcribe(video: &str, model: &str) -> Result<String, String> {
-    // Check the model up front: whisper-cli's own error for a bad path is easy to miss.
-    if !Path::new(model).is_file() {
+/// Transcribes `video` with `engine` and `model` and returns SubRip text.
+pub fn transcribe(video: &str, engine: Engine, model: &str) -> Result<String, String> {
+    // Check a whisper.cpp model up front: whisper-cli's own error for a bad path is easy to
+    // miss. faster-whisper models are usually names, so those are left to the engine.
+    if engine == Engine::Cpp && !Path::new(model).is_file() {
         return Err(format!("whisper model not found: {model}"));
     }
     let dir = std::env::temp_dir().join(format!("clipper-{}", std::process::id()));
@@ -84,7 +130,7 @@ pub fn transcribe(video: &str, model: &str) -> Result<String, String> {
                 String::from_utf8_lossy(&out.stderr)
             ));
         }
-        run_whisper(Command::new(WHISPER_BIN), model, &wav, &dir)
+        run_whisper(Command::new(engine.bin()), engine, model, &wav, &dir)
     })();
     // Best effort: a leftover temp WAV is not worth failing a finished transcription over.
     let _ = std::fs::remove_dir_all(&dir);
@@ -102,7 +148,8 @@ mod tests {
         d
     }
 
-    /// `sh -c SCRIPT sh <whisper args>`: the whisper args become `$1..$7`, so `$7` is `-of`'s value.
+    /// `sh -c SCRIPT sh <whisper args>`: the whisper args become `$1..$7`. For whisper.cpp `$7`
+    /// is `-of`'s value; for faster-whisper `$1` is the WAV and `$7` the output dir.
     fn fake_whisper(script: &str) -> Command {
         let mut c = Command::new("sh");
         c.args(["-c", script, "sh"]);
@@ -120,16 +167,37 @@ mod tests {
             w,
             ["-m", "m.bin", "-f", "/t/a.wav", "-osrt", "-of", "/t/out"]
         );
+        let (cpp, srt) = Engine::Cpp.args("m.bin", Path::new("/t/a.wav"), Path::new("/t"));
+        assert_eq!(cpp[6], "/t/transcript");
+        assert_eq!(srt, PathBuf::from("/t/transcript.srt"));
+        let (fw, srt) = Engine::Faster.args("tiny.en", Path::new("/t/a.wav"), Path::new("/t"));
+        assert_eq!(
+            fw,
+            [
+                "/t/a.wav",
+                "--model",
+                "tiny.en",
+                "--output_format",
+                "srt",
+                "--output_dir",
+                "/t"
+            ]
+        );
+        assert_eq!(srt, PathBuf::from("/t/a.srt"));
     }
 
     #[test]
     fn reads_the_srt_whisper_wrote() {
         let dir = test_dir("ok");
         let cmd = fake_whisper(r#"printf '1\n00:00:01,000 --> 00:00:02,000\nhello\n' > "$7.srt""#);
-        let srt = run_whisper(cmd, "m.bin", Path::new("a.wav"), &dir).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
+        let srt = run_whisper(cmd, Engine::Cpp, "m.bin", Path::new("a.wav"), &dir).unwrap();
         let segs = crate::transcript::parse_srt(&srt).unwrap();
         assert_eq!(crate::transcript::text_in(&segs, 0.0, 5.0), "hello");
+        // faster-whisper writes <wav stem>.srt into --output_dir ($7).
+        let cmd = fake_whisper(r#"printf '1\n00:00:01,000 --> 00:00:02,000\nhi\n' > "$7/a.srt""#);
+        let srt = run_whisper(cmd, Engine::Faster, "tiny", Path::new("a.wav"), &dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(srt.ends_with("hi\n"), "{srt}");
     }
 
     #[test]
@@ -137,15 +205,22 @@ mod tests {
         let dir = test_dir("err");
         let failed = run_whisper(
             fake_whisper("echo boom >&2; exit 1"),
+            Engine::Cpp,
             "m",
             Path::new("a"),
             &dir,
         );
         assert!(failed.unwrap_err().contains("boom"));
-        let silent = run_whisper(fake_whisper("exit 0"), "m", Path::new("a"), &dir);
+        let silent = run_whisper(
+            fake_whisper("exit 0"),
+            Engine::Faster,
+            "m",
+            Path::new("a"),
+            &dir,
+        );
         assert!(silent.unwrap_err().contains("wrote no"));
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(transcribe("in.mp4", "/no/such/model.bin")
+        assert!(transcribe("in.mp4", Engine::Cpp, "/no/such/model.bin")
             .unwrap_err()
             .contains("model not found"));
     }

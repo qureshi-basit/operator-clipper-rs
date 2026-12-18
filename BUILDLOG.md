@@ -337,3 +337,39 @@ reply formats come from how small chat models commonly answer. They are not a ca
 `CLIPPER_REAL_RANK_CMD="ollama run llama3.2:3b" cargo test --test real_models -- --nocapture`,
 record the timing line, both scores and any "asking again" lines. Then do the real-VOD mode
 with `whisper-ctranslate2`. That closes M2.
+
+## 2026-12-18 — Per-call model timeout (`--rank-timeout`)
+
+**What changed**
+- `CommandLlm` now takes a `Duration` and kills a model call that runs past it. The run stops
+  with `ollama gave no reply within 120s (raise --rank-timeout)`. A timeout is not retried:
+  the one-retry rule is for a stray reply, not for a server that is down.
+- `detect --rank-timeout SECS` sets it (needs `--rank-cmd`, default 120 s, enough for a cold
+  model load on CPU).
+- stdout and stderr are now read on their own threads while the main thread polls
+  `try_wait` every 50 ms, in place of `wait_with_output`.
+- Tests: a `sleep 30` is killed after 200 ms, a 1 MB reply from `head -c` comes back whole,
+  and `--rank-timeout` without `--rank-cmd` is rejected. Still std only, no crates (19 unit
+  tests).
+
+**Why this step.** The last M2 item is a real run of 20 model calls (`--top 5 --candidates
+20`). Before this change, a stuck Ollama server or a reasoning model that never stopped made
+`detect` hang with no output and no error. In an unattended run, that is the worst way to
+fail. The real run again needed approval this session did not have, so this step makes sure
+that when it does run, it ends with either numbers or an error.
+
+**Gotcha.** std's `Child` has `wait` and `try_wait` but no wait-with-timeout. The obvious
+fix is a `try_wait` + `sleep` loop, but that is only half of it. `wait_with_output` was
+reading the pipes for us. If you poll without reading, a child that prints more than the
+pipe buffer (64 KiB on Linux) blocks on its write and never exits. The loop then reports a
+working model as timed out. So each pipe gets a reader thread, and the 1 MB test reply is
+there to catch that deadlock. On timeout, the reader threads are dropped rather than
+joined: if the command forked a grandchild that still holds the pipe, `join` would hang
+again.
+
+**Not verified.** Still no run against a real model or a real Whisper engine.
+
+**Next step.** Unchanged: run
+`CLIPPER_REAL_RANK_CMD="ollama run llama3.2:3b" cargo test --test real_models -- --nocapture`,
+record the timing line and both scores, then the real-VOD mode with `whisper-ctranslate2`.
+That closes M2.

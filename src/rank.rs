@@ -2,8 +2,10 @@
 //! answers with a 0-10 "would this make a good short clip" score. The model sits behind the
 //! `Llm` trait so the prompt and reply handling are tested without a network or a model.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::Clip;
 
@@ -13,22 +15,35 @@ pub trait Llm {
 }
 
 /// Runs a local command once per prompt: prompt on stdin, reply on stdout
-/// (for example `ollama run llama3.2`).
+/// (for example `ollama run llama3.2`). A call that runs past `timeout` is killed, so a
+/// stuck model server fails the run instead of hanging it.
 pub struct CommandLlm {
     program: String,
     args: Vec<String>,
+    timeout: Duration,
 }
 
 impl CommandLlm {
     /// shortcut: splits on whitespace with no shell quoting, so arguments cannot contain
     /// spaces; switch to a real argv list if a backend ever needs that.
-    pub fn parse(cmd: &str) -> Option<Self> {
+    pub fn parse(cmd: &str, timeout: Duration) -> Option<Self> {
         let mut parts = cmd.split_whitespace().map(String::from);
         Some(Self {
             program: parts.next()?,
             args: parts.collect(),
+            timeout,
         })
     }
+}
+
+/// Drains a pipe on its own thread, so a chatty child cannot block on a full pipe while
+/// `complete` is polling it for exit.
+fn drain(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    })
 }
 
 impl Llm for CommandLlm {
@@ -47,17 +62,38 @@ impl Llm for CommandLlm {
             .expect("stdin is piped")
             .write_all(prompt.as_bytes())
             .map_err(|e| format!("could not write prompt to {}: {e}", self.program))?;
-        let out = child
-            .wait_with_output()
-            .map_err(|e| format!("{} failed: {e}", self.program))?;
-        if !out.status.success() {
+        let stdout = drain(child.stdout.take().expect("stdout is piped"));
+        let stderr = drain(child.stderr.take().expect("stderr is piped"));
+        // std has no wait-with-timeout, so poll; 50 ms is nothing next to a model call.
+        let deadline = Instant::now() + self.timeout;
+        let status = loop {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|e| format!("{} failed: {e}", self.program))?
+            {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                // The drain threads are not joined: a grandchild could still hold the pipes.
+                return Err(format!(
+                    "{} gave no reply within {:?} (raise --rank-timeout)",
+                    self.program, self.timeout
+                ));
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        let out = stdout.join().unwrap_or_default();
+        if !status.success() {
+            let err = stderr.join().unwrap_or_default();
             return Err(format!(
                 "{} failed:\n{}",
                 self.program,
-                String::from_utf8_lossy(&out.stderr)
+                String::from_utf8_lossy(&err)
             ));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(String::from_utf8_lossy(&out).into_owned())
     }
 }
 
@@ -234,10 +270,28 @@ mod tests {
     #[test]
     fn command_llm_pipes_prompt_through_stdin() {
         // `cat` echoes the prompt back, proving it arrived on stdin intact.
-        let mut cat = CommandLlm::parse("cat").unwrap();
+        let t = Duration::from_secs(10);
+        let mut cat = CommandLlm::parse("cat", t).unwrap();
         assert_eq!(cat.complete("SCORE: 5").unwrap(), "SCORE: 5");
-        assert!(CommandLlm::parse("  ").is_none());
-        let mut missing = CommandLlm::parse("clipper-no-such-binary").unwrap();
+        assert!(CommandLlm::parse("  ", t).is_none());
+        let mut missing = CommandLlm::parse("clipper-no-such-binary", t).unwrap();
         assert!(missing.complete("x").unwrap_err().contains("could not run"));
+    }
+
+    #[test]
+    fn command_llm_is_killed_after_the_timeout() {
+        let mut slow = CommandLlm::parse("sleep 30", Duration::from_millis(200)).unwrap();
+        let started = Instant::now();
+        let err = slow.complete("x").unwrap_err();
+        assert!(err.contains("no reply within 200ms"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn command_llm_reads_replies_bigger_than_a_pipe_buffer() {
+        // 1 MB of output: would deadlock if stdout were only read after the child exits.
+        let cmd = "head -c 1000000 /dev/zero";
+        let mut big = CommandLlm::parse(cmd, Duration::from_secs(10)).unwrap();
+        assert_eq!(big.complete("").unwrap().len(), 1_000_000);
     }
 }

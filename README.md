@@ -8,7 +8,7 @@ and cuts vertical clips.
 
 ## What works today
 
-- `clipper detect <video> [--window SECS] [--top N] [--transcript FILE.srt | --whisper-model MODEL.bin | --faster-whisper MODEL] [--rank-cmd CMD [--candidates K]]` (defaults: 30 s windows, top 5)
+- `clipper detect <video> [--window SECS] [--top N] [--transcript FILE.srt | --whisper-model MODEL.bin | --faster-whisper MODEL] [--rank-cmd CMD [--candidates K] [--rank-timeout SECS]]` (defaults: 30 s windows, top 5)
   runs `ffmpeg -af ebur128=framelog=info`, parses momentary loudness (M) from the log,
   keeps the loudest value per second and scores every window as
   *mean loudness − median loudness of the whole video* (LU). It prints the top N
@@ -46,6 +46,9 @@ and cuts vertical clips.
   and keeps the `N` it rates highest. Without it the LLM sees only the top `N`, so it can
   reorder them but never bring in a quieter window. `--top 5 --candidates 20` costs 20
   model calls.
+- `--rank-timeout SECS` (needs `--rank-cmd`, default 120) caps each model call. A call that
+  runs longer is killed and the run stops with `… gave no reply within 120s`, so a stuck
+  model server fails the run instead of hanging it. A timeout is not retried.
 - `clipper cut <video> <start_secs> <end_secs> <out.mp4>` cuts that range, center-crops
   to 9:16 (keeps the full width if the source is already narrower), scales to 1080x1920
   and encodes H.264/AAC.
@@ -53,7 +56,8 @@ and cuts vertical clips.
   JSON output (including string escaping), SRT parsing/slicing, the ffmpeg cut
   arguments, and LLM prompt building, reply parsing (including Markdown-decorated scores),
   ranking and the one-retry rule (with a fake model, plus a
-  stdin round trip through `cat`), the audio-extraction, `whisper-cli` and
+  stdin round trip through `cat`, a `sleep` killed by the per-call timeout, and a 1 MB reply
+  read without deadlocking on the pipe), the audio-extraction, `whisper-cli` and
   `whisper-ctranslate2` arguments, reading the SRT back from a stand-in for each engine (an
   `sh -c` script), and the detect flag conflicts.
 - An end-to-end test (`tests/e2e.rs`) runs the built `clipper` binary with real ffmpeg on a
@@ -102,7 +106,8 @@ vertical clips and post them.
 - M2 — transcript (whisper.cpp / faster-whisper) and LLM ranking of candidate windows
   (in progress: SRT transcript import, per-window text, LLM ranking through a local
   command, a wider LLM candidate pool (`--candidates`), per-window `loud_rank` and LLM
-  timing for measuring the ranker, tolerant score parsing with one retry per window, running whisper.cpp (`--whisper-model`) or faster-whisper (`--faster-whisper`)
+  timing for measuring the ranker, tolerant score parsing with one retry per window, a
+  per-call model timeout (`--rank-timeout`), running whisper.cpp (`--whisper-model`) or faster-whisper (`--faster-whisper`)
   from clipper, and an end-to-end test of the whole pipeline with real ffmpeg and stand-in
   models done, plus an opt-in real-model test (`tests/real_models.rs`) that turns that run into
   one command; actually running it with a real Whisper engine and a real local model is still to do)

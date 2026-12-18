@@ -81,6 +81,8 @@ pub fn prompt(text: &str, start: usize, end: usize) -> String {
 
 /// Pulls the 0-10 score out of a reply. Uses the last `SCORE:` (any case) so a model that
 /// restates the instructions before answering still parses; a bare number also counts.
+/// Markdown or brackets before the number (`**SCORE:** 7`, `SCORE: [7]`) are skipped, since
+/// small chat models add them even when asked for a plain line.
 pub fn parse_score(reply: &str) -> Option<u8> {
     let lower = reply.to_ascii_lowercase();
     let tail = match lower.rfind("score:") {
@@ -88,7 +90,7 @@ pub fn parse_score(reply: &str) -> Option<u8> {
         None => lower.as_str(),
     };
     let digits: String = tail
-        .trim_start()
+        .trim_start_matches(|c: char| c.is_whitespace() || "*_`[(\"'".contains(c))
         .chars()
         .take_while(char::is_ascii_digit)
         .collect();
@@ -99,15 +101,24 @@ pub fn parse_score(reply: &str) -> Option<u8> {
 /// `clips` must arrive in loudness order: each gets its 1-based `loud_rank` before the
 /// sort, so the output shows which picks the LLM pulled up from lower down.
 /// The sort is stable, so equal LLM scores keep their loudness order.
+/// A reply with no score is asked again once, since sampling models stray now and then and
+/// one stray reply should not throw away a whole `--candidates` run.
 pub fn rank(llm: &mut impl Llm, clips: &mut [Clip]) -> Result<(), String> {
     for (i, c) in clips.iter_mut().enumerate() {
         c.loud_rank = Some(i + 1);
         let p = prompt(c.text.as_deref().unwrap_or_default(), c.start, c.end);
-        let reply = llm.complete(&p)?;
-        // An unparseable reply is an error, not a silent 0, so a misconfigured model shows up.
+        let mut reply = llm.complete(&p)?;
+        if parse_score(&reply).is_none() {
+            eprintln!(
+                "llm: window {}-{} gave no score, asking again",
+                c.start, c.end
+            );
+            reply = llm.complete(&p)?;
+        }
+        // A second miss is an error, not a silent 0, so a misconfigured model shows up.
         let score = parse_score(&reply).ok_or_else(|| {
             format!(
-                "window {}-{}: no 0-10 score in LLM reply {:?}",
+                "window {}-{}: no 0-10 score in LLM reply {:?} (after one retry)",
                 c.start,
                 c.end,
                 reply.trim()
@@ -154,6 +165,13 @@ mod tests {
         assert_eq!(parse_score("Funny bit.\nscore:10"), Some(10));
         // The model may echo the instruction "SCORE: N"; the last one is the answer.
         assert_eq!(parse_score("Format: SCORE: N\nSCORE: 3"), Some(3));
+        // Markdown/bracket decoration small chat models add around the number.
+        assert_eq!(parse_score("**SCORE:** 7"), Some(7));
+        assert_eq!(parse_score("SCORE: **8**"), Some(8));
+        assert_eq!(parse_score("SCORE: [6]"), Some(6));
+        assert_eq!(parse_score("SCORE: `5`"), Some(5));
+        assert_eq!(parse_score("**SCORE:** 11"), None);
+        assert_eq!(parse_score("SCORE: -3"), None);
         assert_eq!(parse_score("SCORE: 11"), None);
         assert_eq!(parse_score("SCORE: high"), None);
         assert_eq!(parse_score(""), None);
@@ -191,14 +209,26 @@ mod tests {
     }
 
     #[test]
-    fn bad_reply_is_an_error_naming_the_window() {
+    fn bad_reply_is_retried_once_then_an_error_naming_the_window() {
+        // One stray reply: the retry's score is used, with the same prompt.
         let mut clips = vec![clip(60, "a")];
         let mut llm = Fake {
-            replies: vec!["I can't rate this."],
+            replies: vec!["I can't rate this.", "SCORE: 6"],
+            prompts: Vec::new(),
+        };
+        rank(&mut llm, &mut clips).unwrap();
+        assert_eq!(clips[0].llm, Some(6));
+        assert_eq!(llm.prompts.len(), 2);
+        assert_eq!(llm.prompts[0], llm.prompts[1]);
+
+        // Two in a row: an error, and no third call (the Fake would panic on one).
+        let mut llm = Fake {
+            replies: vec!["I can't rate this.", "Still no."],
             prompts: Vec::new(),
         };
         let err = rank(&mut llm, &mut clips).unwrap_err();
         assert!(err.contains("window 60-90"), "{err}");
+        assert!(err.contains("after one retry"), "{err}");
     }
 
     #[test]

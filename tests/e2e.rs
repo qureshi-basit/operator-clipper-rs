@@ -1,54 +1,16 @@
 //! End-to-end: runs the built `clipper` binary with real ffmpeg on a synthetic video, with a
 //! stand-in LLM and stand-in `whisper-cli` / `whisper-ctranslate2`. Skips (with a message) when ffmpeg is missing.
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+mod common;
+
+use common::{clipper, ffmpeg_available, make_video, stdout_ok};
+use std::process::Command;
 
 const SRT: &str = "1\n00:00:06,000 --> 00:00:08,000\nno way, that's insane\n\n\
                    2\n00:00:21,000 --> 00:00:23,000\nok moving on\n";
 
 /// Prompt on stdin; the window that mentions "insane" is the highlight.
 const RANK_SH: &str = "if grep -q insane; then echo 'SCORE: 9'; else echo 'SCORE: 2'; fi\n";
-
-fn ffmpeg_available() -> bool {
-    Command::new("ffmpeg").arg("-version").output().is_ok()
-}
-
-fn clipper(args: &[&str], path: Option<&str>) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_clipper"));
-    cmd.args(args);
-    if let Some(p) = path {
-        cmd.env("PATH", p);
-    }
-    cmd.output().expect("run clipper")
-}
-
-fn stdout_ok(o: Output) -> String {
-    let err = String::from_utf8_lossy(&o.stderr);
-    assert!(o.status.success(), "clipper failed: {err}");
-    String::from_utf8(o.stdout).unwrap().trim().to_string()
-}
-
-/// 40 s, 320x180 test pattern. The tone is loud at 20-25 s, medium at 5-10 s, quiet otherwise.
-fn make_video(dir: &Path) -> PathBuf {
-    let video = dir.join("vod.mp4");
-    let vol = "volume='if(between(t,20,25),1,if(between(t,5,10),0.3,0.003))':eval=frame";
-    let o = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-y"])
-        .args([
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc=size=320x180:rate=10:duration=40",
-        ])
-        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=40"])
-        .args(["-af", vol, "-c:v", "libx264", "-c:a", "aac", "-shortest"])
-        .arg(&video)
-        .output()
-        .unwrap();
-    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    video
-}
 
 /// One test, so no other thread forks while the stub `whisper-cli` is being written: a fork
 /// that inherits the open write handle makes exec fail with ETXTBSY.

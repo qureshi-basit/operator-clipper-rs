@@ -128,19 +128,38 @@ pub fn parse_score(reply: &str) -> Option<u8> {
     digits.parse().ok().filter(|n| *n <= 10)
 }
 
+/// True if `text` has a letter or digit outside `[...]`/`(...)`. Whisper marks non-speech
+/// that way (`[BLANK_AUDIO]` from whisper.cpp, `[Music]`, `(upbeat music)`), so a window
+/// holding only such tags or punctuation has nothing for the model to rate.
+pub fn has_speech(text: &str) -> bool {
+    let mut depth = 0usize;
+    text.chars().any(|c| match c {
+        '[' | '(' => {
+            depth += 1;
+            false
+        }
+        ']' | ')' => {
+            depth = depth.saturating_sub(1);
+            false
+        }
+        c => depth == 0 && c.is_alphanumeric(),
+    })
+}
+
 /// Scores every clip with the model, then orders clips by that score, highest first.
 /// `clips` must arrive in loudness order: each gets its 1-based `loud_rank` before the
 /// sort, so the output shows which picks the LLM pulled up from lower down.
 /// The sort is stable, so equal LLM scores keep their loudness order.
 /// A reply with no score is asked again once, since sampling models stray now and then and
 /// one stray reply should not throw away a whole `--candidates` run.
-/// A window with no transcript text scores 0 without a model call: the model would only be
-/// guessing, and loud music or game audio with no talking is common in a stream's top 20.
+/// A window with no speech (see `has_speech`) scores 0 without a model call: the model would
+/// only be guessing, and loud music or game audio with no talking is common in a stream's
+/// top 20. Windows with speech keep their tags in the prompt, since `[laughter]` is a signal.
 pub fn rank(llm: &mut impl Llm, clips: &mut [Clip]) -> Result<(), String> {
     for (i, c) in clips.iter_mut().enumerate() {
         c.loud_rank = Some(i + 1);
         let text = c.text.as_deref().unwrap_or_default();
-        if text.trim().is_empty() {
+        if !has_speech(text) {
             eprintln!("llm: window {}-{} has no speech, scored 0", c.start, c.end);
             c.llm = Some(0);
             continue;
@@ -237,6 +256,44 @@ mod tests {
         assert!(llm.prompts[0].contains("Transcript:\ngg\n"));
         let order: Vec<_> = clips.iter().map(|c| (c.start, c.llm)).collect();
         assert_eq!(order, vec![(60, Some(3)), (0, Some(0)), (120, Some(0))]);
+
+        // Whisper's non-speech tags count as silence; a tag next to real words is kept.
+        let mut clips = vec![
+            clip(0, "[BLANK_AUDIO]"),
+            clip(60, "[Music] (upbeat music) ♪ ..."),
+            clip(120, "[laughter] no way"),
+        ];
+        let mut llm = Fake {
+            replies: vec!["SCORE: 8"],
+            prompts: Vec::new(),
+        };
+        rank(&mut llm, &mut clips).unwrap();
+        assert_eq!(llm.prompts.len(), 1);
+        assert!(llm.prompts[0].contains("Transcript:\n[laughter] no way\n"));
+        assert_eq!((clips[0].start, clips[0].llm), (120, Some(8)));
+    }
+
+    #[test]
+    fn speech_ignores_whisper_tags_and_punctuation() {
+        for silent in [
+            "",
+            " \n",
+            "[BLANK_AUDIO]",
+            "(music) [Applause]",
+            "♪ ... ♪",
+            "[a [b] c]",
+        ] {
+            assert!(!has_speech(silent), "{silent:?}");
+        }
+        for spoken in [
+            "gg",
+            "[Music] no way",
+            "7",
+            "(laughs) é",
+            "stray ] bracket ok",
+        ] {
+            assert!(has_speech(spoken), "{spoken:?}");
+        }
     }
 
     #[test]

@@ -1,0 +1,199 @@
+//! LLM ranking for M2. Each candidate window's transcript goes to a language model, which
+//! answers with a 0-10 "would this make a good short clip" score. The model sits behind the
+//! `Llm` trait so the prompt and reply handling are tested without a network or a model.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use crate::Clip;
+
+/// Anything that turns a prompt into a reply.
+pub trait Llm {
+    fn complete(&mut self, prompt: &str) -> Result<String, String>;
+}
+
+/// Runs a local command once per prompt: prompt on stdin, reply on stdout
+/// (for example `ollama run llama3.2`).
+pub struct CommandLlm {
+    program: String,
+    args: Vec<String>,
+}
+
+impl CommandLlm {
+    /// shortcut: splits on whitespace with no shell quoting, so arguments cannot contain
+    /// spaces; switch to a real argv list if a backend ever needs that.
+    pub fn parse(cmd: &str) -> Option<Self> {
+        let mut parts = cmd.split_whitespace().map(String::from);
+        Some(Self {
+            program: parts.next()?,
+            args: parts.collect(),
+        })
+    }
+}
+
+impl Llm for CommandLlm {
+    fn complete(&mut self, prompt: &str) -> Result<String, String> {
+        let mut child = Command::new(&self.program)
+            .args(&self.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("could not run {}: {e}", self.program))?;
+        // The taken stdin handle drops after the write, so the model sees end of input.
+        child
+            .stdin
+            .take()
+            .expect("stdin is piped")
+            .write_all(prompt.as_bytes())
+            .map_err(|e| format!("could not write prompt to {}: {e}", self.program))?;
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("{} failed: {e}", self.program))?;
+        if !out.status.success() {
+            return Err(format!(
+                "{} failed:\n{}",
+                self.program,
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+}
+
+/// The prompt for one window. Asks for a fixed `SCORE: N` line so the reply is parseable
+/// even when the model adds an explanation around it.
+pub fn prompt(text: &str, start: usize, end: usize) -> String {
+    let text = if text.trim().is_empty() {
+        "(no speech)"
+    } else {
+        text
+    };
+    format!(
+        "You pick highlights from a livestream for YouTube Shorts.\n\
+         Below is the transcript of seconds {start} to {end}.\n\
+         Rate from 0 to 10 how likely it is to work as a standalone short clip\n\
+         (funny, surprising, emotional or hype moments score high; filler scores low).\n\
+         Answer with one line in the form SCORE: N\n\n\
+         Transcript:\n{text}\n"
+    )
+}
+
+/// Pulls the 0-10 score out of a reply. Uses the last `SCORE:` (any case) so a model that
+/// restates the instructions before answering still parses; a bare number also counts.
+pub fn parse_score(reply: &str) -> Option<u8> {
+    let lower = reply.to_ascii_lowercase();
+    let tail = match lower.rfind("score:") {
+        Some(i) => &lower[i + "score:".len()..],
+        None => lower.as_str(),
+    };
+    let digits: String = tail
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok().filter(|n| *n <= 10)
+}
+
+/// Scores every clip with the model, then orders clips by that score, highest first.
+/// The sort is stable, so equal LLM scores keep their loudness order.
+pub fn rank(llm: &mut impl Llm, clips: &mut [Clip]) -> Result<(), String> {
+    for c in clips.iter_mut() {
+        let p = prompt(c.text.as_deref().unwrap_or_default(), c.start, c.end);
+        let reply = llm.complete(&p)?;
+        // An unparseable reply is an error, not a silent 0, so a misconfigured model shows up.
+        let score = parse_score(&reply).ok_or_else(|| {
+            format!(
+                "window {}-{}: no 0-10 score in LLM reply {:?}",
+                c.start,
+                c.end,
+                reply.trim()
+            )
+        })?;
+        c.llm = Some(score);
+    }
+    clips.sort_by_key(|c| std::cmp::Reverse(c.llm));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Replies from a canned list and records the prompts it was given.
+    struct Fake {
+        replies: Vec<&'static str>,
+        prompts: Vec<String>,
+    }
+
+    impl Llm for Fake {
+        fn complete(&mut self, prompt: &str) -> Result<String, String> {
+            self.prompts.push(prompt.to_string());
+            Ok(self.replies.remove(0).to_string())
+        }
+    }
+
+    fn clip(start: usize, text: &str) -> Clip {
+        Clip {
+            start,
+            end: start + 30,
+            score: 1.0,
+            text: Some(text.into()),
+            llm: None,
+        }
+    }
+
+    #[test]
+    fn parses_scores() {
+        assert_eq!(parse_score("SCORE: 7"), Some(7));
+        assert_eq!(parse_score("  9\n"), Some(9));
+        assert_eq!(parse_score("Funny bit.\nscore:10"), Some(10));
+        // The model may echo the instruction "SCORE: N"; the last one is the answer.
+        assert_eq!(parse_score("Format: SCORE: N\nSCORE: 3"), Some(3));
+        assert_eq!(parse_score("SCORE: 11"), None);
+        assert_eq!(parse_score("SCORE: high"), None);
+        assert_eq!(parse_score(""), None);
+    }
+
+    #[test]
+    fn prompt_includes_window_and_text() {
+        let p = prompt("no way", 120, 150);
+        assert!(p.contains("seconds 120 to 150"));
+        assert!(p.ends_with("Transcript:\nno way\n"));
+        assert!(prompt("  ", 0, 30).contains("(no speech)"));
+    }
+
+    #[test]
+    fn ranks_by_llm_score_keeping_loudness_order_on_ties() {
+        let mut clips = vec![clip(0, "a"), clip(60, "b"), clip(120, "c")];
+        let mut llm = Fake {
+            replies: vec!["SCORE: 4", "SCORE: 9", "SCORE: 4"],
+            prompts: Vec::new(),
+        };
+        rank(&mut llm, &mut clips).unwrap();
+        let order: Vec<_> = clips.iter().map(|c| (c.start, c.llm)).collect();
+        assert_eq!(order, vec![(60, Some(9)), (0, Some(4)), (120, Some(4))]);
+        assert!(llm.prompts[1].contains("Transcript:\nb\n"));
+    }
+
+    #[test]
+    fn bad_reply_is_an_error_naming_the_window() {
+        let mut clips = vec![clip(60, "a")];
+        let mut llm = Fake {
+            replies: vec!["I can't rate this."],
+            prompts: Vec::new(),
+        };
+        let err = rank(&mut llm, &mut clips).unwrap_err();
+        assert!(err.contains("window 60-90"), "{err}");
+    }
+
+    #[test]
+    fn command_llm_pipes_prompt_through_stdin() {
+        // `cat` echoes the prompt back, proving it arrived on stdin intact.
+        let mut cat = CommandLlm::parse("cat").unwrap();
+        assert_eq!(cat.complete("SCORE: 5").unwrap(), "SCORE: 5");
+        assert!(CommandLlm::parse("  ").is_none());
+        let mut missing = CommandLlm::parse("clipper-no-such-binary").unwrap();
+        assert!(missing.complete("x").unwrap_err().contains("could not run"));
+    }
+}

@@ -39,10 +39,13 @@ and cuts vertical clips.
   arguments, and LLM prompt building, reply parsing and ranking (with a fake model, plus a
   stdin round trip through `cat`), the whisper.cpp audio-extraction and `whisper-cli`
   arguments, reading the SRT back from a stand-in `whisper-cli` (an `sh -c` script), and
-  the detect flag conflicts. Both ffmpeg commands in `detect` and `cut` were checked by hand
-  with ffmpeg on a synthetic test video. The `--transcript`, `--whisper-model` and
-  `--rank-cmd` paths are unit-tested only. They have not been run against real whisper.cpp
-  or a real local model yet.
+  the detect flag conflicts.
+- An end-to-end test (`tests/e2e.rs`) runs the built `clipper` binary with real ffmpeg on a
+  synthetic 40 s video. It checks plain `detect`, `--transcript` + `--rank-cmd` (a stand-in
+  `sh` script plays the LLM and reorders the windows), `--whisper-model` with a stand-in
+  `whisper-cli` on `PATH` (same output as the SRT run), and that `cut` writes 1080x1920. It
+  skips when ffmpeg is missing; CI installs ffmpeg so it runs there. It has not been run
+  against real whisper.cpp or a real local model yet.
 
 Needs `ffmpeg` on `PATH`. Loudness is a crude proxy: crowd noise, music or one loud
 sound effect all count as highlights. Only times in plain seconds are accepted.
@@ -70,8 +73,9 @@ vertical clips and post them.
 - **M1 — loudness detection + 9:16 cut via ffmpeg (done; built and tested in CI)**
 - M2 — transcript (whisper.cpp / faster-whisper) and LLM ranking of candidate windows
   (in progress: SRT transcript import, per-window text, LLM ranking through a local
-  command and running whisper.cpp from clipper (`--whisper-model`) done; a validated run
-  with real whisper.cpp and a real local model still to do)
+  command, running whisper.cpp from clipper (`--whisper-model`) and an end-to-end test of
+  the whole pipeline with real ffmpeg and stand-in models done; a validated run with real
+  whisper.cpp and a real local model still to do)
 - M3 — burned-in captions (ASS subtitles via ffmpeg), face-aware crop
 - M4 — auto-posting to YouTube Shorts (Data API) and Instagram Reels (Graph API)
 - M5 — stream ingest: yt-dlp for VODs, live Twitch/YouTube capture with rolling detection

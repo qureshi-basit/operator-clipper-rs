@@ -283,11 +283,12 @@ echoed loudness, or a parser that read the wrong number, cannot pass it.
 **Gotcha.** Sharing helpers between integration tests has two traps. `tests/common.rs` is
 compiled as its own test binary, so `cargo test` prints an extra empty "running 0 tests"
 block for it. `tests/common/mod.rs` is not a test target, and each test file pulls it in with
-`mod common;`. Second, every test binary compiles that module separately. `real_models.rs`
-never calls the `PATH`-override part of `clipper()` the way `e2e.rs` does, and helpers one
-binary does not use are dead code *in that binary*. `pub` does not help, because the test
-file is the crate root. Under `clippy -D warnings` that is a build failure, so the module
-starts with `#![allow(dead_code)]`.
+`mod common;`. Second, every test binary compiles that module separately, so a helper that one
+binary does not call is dead code *in that binary*. `pub` does not help, because the test
+file is the crate root, and under `clippy -D warnings` that fails the build. The usual fix is a
+blanket `#![allow(dead_code)]` on the module. I added one by reflex, then removed it after
+clippy passed without it, because both binaries call all four helpers today. A blanket allow
+would also hide a helper that *every* binary stopped using.
 
 **Not verified.** The test was *not* run against a real model. `llama3.2:3b` is installed
 locally under Ollama, but running `ollama` (directly or through `cargo test` with the env var

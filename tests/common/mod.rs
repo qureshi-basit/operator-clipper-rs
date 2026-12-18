@@ -1,5 +1,4 @@
-//! Helpers shared by the integration tests. Each test binary uses a different subset.
-#![allow(dead_code)]
+//! Helpers shared by the integration tests (`mod common;` in each test file).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

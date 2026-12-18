@@ -527,3 +527,30 @@ from what JSON mode can emit. They were not captured from a real Ollama reply.
 `CLIPPER_REAL_RANK_CMD="ollama run llama3.2:3b --format json" cargo test --test real_models -- --nocapture`
 and record the timing line and both scores. Then run the real-VOD mode with
 `--faster-whisper tiny.en --save-transcript vod.srt`. That closes M2.
+
+## 2026-12-18 — Blocked: M2 needs a human-approved real-model run
+
+**What changed**
+- No code. Only this entry.
+
+**Why this step.** All of M2's code is in place. The only thing left is the validated run with
+a real local model and a real Whisper engine. In this unattended session, even `ollama list`
+was refused approval, so that run cannot happen here. Running the same model through
+`CLIPPER_REAL_RANK_CMD=… cargo test` would get around that refusal instead of respecting it,
+so I did not do it. The last nine steps hardened the ranker around this gap (retry, timeout,
+JSON scores, no-speech skip). Each was reasonable, but one more would add code that no real
+reply has tested yet. Stopping is the honest step.
+
+**Gotcha.** An automated loop that can't reach its real exit test will keep shipping
+"defensive" features: each one is small, tested and green, and the milestone never closes.
+Once the same "Next step" line appears unchanged in three or more entries, the next step is
+a human, not another commit.
+
+**Next step (needs a person at the machine).**
+1. `ollama pull llama3.2:3b`, then
+   `CLIPPER_REAL_RANK_CMD="ollama run llama3.2:3b --format json" cargo test --test real_models -- --nocapture`.
+   Record the timing line and both scores.
+2. `pip install whisper-ctranslate2`, then the VOD mode with
+   `CLIPPER_REAL_VOD=vod.mp4 CLIPPER_REAL_SOURCE="--faster-whisper tiny.en"`. Record the
+   `loud_rank > 5` count and the `has no speech` lines.
+3. Fix whatever that run breaks, then mark M2 done in the README.

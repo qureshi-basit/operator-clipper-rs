@@ -1,10 +1,11 @@
 //! clipper: loudness-based highlight detection + 9:16 cutting, both by shelling out to ffmpeg. std-only.
 
+mod rank;
 mod transcript;
 
 use std::process::{exit, Command};
 
-const USAGE: &str = "usage:\n  clipper detect <video> [--window SECS] [--top N] [--transcript FILE.srt]\n  clipper cut <video> <start_secs> <end_secs> <out.mp4>";
+const USAGE: &str = "usage:\n  clipper detect <video> [--window SECS] [--top N] [--transcript FILE.srt [--rank-cmd CMD]]\n  clipper cut <video> <start_secs> <end_secs> <out.mp4>";
 
 #[derive(Debug, PartialEq)]
 pub struct Clip {
@@ -14,6 +15,8 @@ pub struct Clip {
     pub score: f64,
     /// Transcript text overlapping the window, when a transcript was given.
     pub text: Option<String>,
+    /// 0-10 LLM highlight score, when `--rank-cmd` was given.
+    pub llm: Option<u8>,
 }
 
 /// Pulls (t, M) pairs from ffmpeg `ebur128=framelog=info` stderr lines like
@@ -57,6 +60,7 @@ pub fn top_windows(loud: &[f64], window: usize, n: usize) -> Vec<Clip> {
             end: s + window,
             score: loud[s..s + window].iter().sum::<f64>() / window as f64 - median,
             text: None,
+            llm: None,
         })
         .collect();
     cands.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -100,8 +104,9 @@ pub fn to_json(clips: &[Clip]) -> String {
                 .as_deref()
                 .map(|t| format!(",\"text\":{}", json_str(t)))
                 .unwrap_or_default();
+            let llm = c.llm.map(|n| format!(",\"llm\":{n}")).unwrap_or_default();
             format!(
-                "{{\"start\":{},\"end\":{},\"score\":{:.2}{text}}}",
+                "{{\"start\":{},\"end\":{},\"score\":{:.2}{text}{llm}}}",
                 c.start, c.end, c.score
             )
         })
@@ -144,7 +149,19 @@ fn ffmpeg(args: &[String]) -> Result<std::process::Output, String> {
         .map_err(|e| format!("could not run ffmpeg: {e}"))
 }
 
-fn detect(video: &str, window: usize, top: usize, srt: Option<&str>) -> Result<String, String> {
+fn detect(
+    video: &str,
+    window: usize,
+    top: usize,
+    srt: Option<&str>,
+    rank_cmd: Option<&str>,
+) -> Result<String, String> {
+    if rank_cmd.is_some() && srt.is_none() {
+        return Err("--rank-cmd needs --transcript: the LLM ranks what was said".into());
+    }
+    let mut llm = rank_cmd
+        .map(|c| rank::CommandLlm::parse(c).ok_or("--rank-cmd is empty"))
+        .transpose()?;
     // Read the transcript first so a bad path fails before the slow ffmpeg pass.
     let segments = srt
         .map(|p| {
@@ -179,13 +196,16 @@ fn detect(video: &str, window: usize, top: usize, srt: Option<&str>) -> Result<S
             c.text = Some(transcript::text_in(segs, c.start as f64, c.end as f64));
         }
     }
+    if let Some(llm) = &mut llm {
+        rank::rank(llm, &mut clips)?;
+    }
     Ok(to_json(&clips))
 }
 
 fn run(args: &[String]) -> Result<(), String> {
     match args {
         [cmd, video, rest @ ..] if cmd.as_str() == "detect" => {
-            let (mut window, mut top, mut srt) = (30, 5, None);
+            let (mut window, mut top, mut srt, mut rank_cmd) = (30, 5, None, None);
             let mut it = rest.iter();
             while let Some(flag) = it.next() {
                 let val = it.next().ok_or(USAGE)?;
@@ -194,10 +214,11 @@ fn run(args: &[String]) -> Result<(), String> {
                     "--window" => window = num()?,
                     "--top" => top = num()?,
                     "--transcript" => srt = Some(val.as_str()),
+                    "--rank-cmd" => rank_cmd = Some(val.as_str()),
                     _ => return Err(USAGE.into()),
                 }
             }
-            println!("{}", detect(video, window, top, srt)?);
+            println!("{}", detect(video, window, top, srt, rank_cmd)?);
             Ok(())
         }
         [cmd, video, start, end, out] if cmd.as_str() == "cut" => {
@@ -265,7 +286,8 @@ some other ffmpeg line
                 start: 1,
                 end: 4,
                 score: 2.5,
-                text: None
+                text: None,
+                llm: None,
             }]),
             r#"[{"start":1,"end":4,"score":2.50}]"#
         );
@@ -274,10 +296,11 @@ some other ffmpeg line
             end: 1,
             score: 0.0,
             text: Some("say \"gg\"\\\n\u{1}é".into()),
+            llm: Some(8),
         };
         assert_eq!(
             to_json(&[c]),
-            r#"[{"start":0,"end":1,"score":0.00,"text":"say \"gg\"\\\n\u0001é"}]"#
+            r#"[{"start":0,"end":1,"score":0.00,"text":"say \"gg\"\\\n\u0001é","llm":8}]"#
         );
         let a = cut_args("in.mp4", 1.5, 4.0, "out.mp4");
         assert_eq!(&a[4..10], &["-ss", "1.5", "-i", "in.mp4", "-t", "2.5"]);

@@ -112,16 +112,23 @@ pub fn prompt(text: &str, start: usize, end: usize) -> String {
 
 /// Pulls the 0-10 score out of a reply. Uses the last `SCORE:` (any case) so a model that
 /// restates the instructions before answering still parses; a bare number also counts.
-/// Markdown or brackets before the number (`**SCORE:** 7`, `SCORE: [7]`) are skipped, since
-/// small chat models add them even when asked for a plain line.
+/// Markdown, quotes or brackets around the key or number (`**SCORE:** 7`, `SCORE: [7]`) are
+/// skipped, since small chat models add them even when asked for a plain line. That also
+/// reads JSON (`{"score": 7}`), which `ollama run --format json` forces the model to write.
 pub fn parse_score(reply: &str) -> Option<u8> {
+    let decor = |c: char| c.is_whitespace() || "*_`[(\"'".contains(c);
     let lower = reply.to_ascii_lowercase();
-    let tail = match lower.rfind("score:") {
-        Some(i) => &lower[i + "score:".len()..],
-        None => lower.as_str(),
-    };
+    // The last "score" whose next non-decoration character is ':' (so "scores" is skipped).
+    let tail = lower
+        .rmatch_indices("score")
+        .find_map(|(i, _)| {
+            lower[i + "score".len()..]
+                .trim_start_matches(decor)
+                .strip_prefix(':')
+        })
+        .unwrap_or(&lower);
     let digits: String = tail
-        .trim_start_matches(|c: char| c.is_whitespace() || "*_`[(\"'".contains(c))
+        .trim_start_matches(decor)
         .chars()
         .take_while(char::is_ascii_digit)
         .collect();
@@ -228,6 +235,12 @@ mod tests {
         assert_eq!(parse_score("SCORE: **8**"), Some(8));
         assert_eq!(parse_score("SCORE: [6]"), Some(6));
         assert_eq!(parse_score("SCORE: `5`"), Some(5));
+        // JSON, as `ollama run --format json` writes it, including a quoted number.
+        assert_eq!(parse_score("{\"score\": 7}"), Some(7));
+        assert_eq!(parse_score("{\n  \"SCORE\" : \"4\"\n}"), Some(4));
+        assert_eq!(parse_score("{\"score\": 12}"), None);
+        // An echoed "filler scores low" is not mistaken for the key.
+        assert_eq!(parse_score("SCORE: 6\nfiller scores: low"), Some(6));
         assert_eq!(parse_score("**SCORE:** 11"), None);
         assert_eq!(parse_score("SCORE: -3"), None);
         assert_eq!(parse_score("SCORE: 11"), None);

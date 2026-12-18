@@ -373,3 +373,39 @@ again.
 `CLIPPER_REAL_RANK_CMD="ollama run llama3.2:3b" cargo test --test real_models -- --nocapture`,
 record the timing line and both scores, then the real-VOD mode with `whisper-ctranslate2`.
 That closes M2.
+
+## 2026-12-18 — No model call for windows without speech
+
+**What changed**
+- `rank::rank` gives a window with no transcript text (missing, or only whitespace)
+  `"llm":0` without calling the model, and prints `llm: window S-E has no speech, scored 0`
+  to stderr. `loud_rank` is still set, so the window keeps its place in the measurement.
+- `rank::prompt` lost its `(no speech)` placeholder branch, since blank text no longer
+  reaches it.
+- New unit test: of three windows (no text, `"gg"`, whitespace only), the fake model gets
+  exactly one prompt, and the two silent windows sort below the spoken one at 0. No crates
+  were added (23 tests across the suites).
+
+**Why this step.** The planned run that closes M2 is `--top 5 --candidates 20` on a real
+VOD. The 20 loudest windows of a gaming stream often include stretches of loud game audio,
+music or alerts with nobody talking. Before this change, each one cost a full model call
+(seconds on CPU) to rate the literal text `(no speech)`, and the 0-10 that came back was a
+guess that could put a silent window above a spoken one. The real run itself still needed
+approval this unattended session did not have (`ollama run` was refused again), so this step
+makes that run cheaper and its scores easier to trust.
+
+**Gotcha.** Asking an LLM to rate "(no speech)" looks harmless. A placeholder is better than
+an empty prompt, after all. But it hands a sampling model a question with no information in
+it, and its answer is noise that drives the ordering. The deterministic 0 says what is known:
+the ranker ranks *speech*, and this window has none. Where it lives matters too. The check
+sits in `rank`, before the prompt is built, not inside `prompt`, because only `rank` can skip
+the call. A smarter placeholder in `prompt` would still pay for the call.
+
+**Not verified.** Still no run against a real model or a real Whisper engine. The claim that
+silent windows are common in a real top 20 is an expectation for gaming streams. It was not
+measured.
+
+**Next step.** Unchanged: run
+`CLIPPER_REAL_RANK_CMD="ollama run llama3.2:3b" cargo test --test real_models -- --nocapture`,
+record the timing line and both scores, then run the real-VOD mode with `whisper-ctranslate2`
+and count the `has no speech` lines next to the `loud_rank > 5` count. That closes M2.

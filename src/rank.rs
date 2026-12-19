@@ -55,13 +55,14 @@ impl Llm for CommandLlm {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("could not run {}: {e}", self.program))?;
-        // The taken stdin handle drops after the write, so the model sees end of input.
-        child
-            .stdin
-            .take()
-            .expect("stdin is piped")
-            .write_all(prompt.as_bytes())
-            .map_err(|e| format!("could not write prompt to {}: {e}", self.program))?;
+        // Written on its own thread, so a command that never reads a long prompt still hits the
+        // timeout below. The handle drops after the write, so the model sees end of input.
+        let mut stdin = child.stdin.take().expect("stdin is piped");
+        let input = prompt.to_owned();
+        thread::spawn(move || {
+            // A broken pipe means the command quit early; its exit status and stderr say why.
+            let _ = stdin.write_all(input.as_bytes());
+        });
         let stdout = drain(child.stdout.take().expect("stdout is piped"));
         let stderr = drain(child.stderr.take().expect("stderr is piped"));
         // std has no wait-with-timeout, so poll; 50 ms is nothing next to a model call.
@@ -371,6 +372,28 @@ mod tests {
         let mut slow = CommandLlm::parse("sleep 30", Duration::from_millis(200)).unwrap();
         let started = Instant::now();
         let err = slow.complete("x").unwrap_err();
+        assert!(err.contains("no reply within 200ms"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn command_llm_survives_a_command_that_never_reads_the_prompt() {
+        // Bigger than the default pipe buffer, so the write cannot finish unless it is read.
+        let prompt = "x".repeat(1_000_000);
+        // Exited early: its own stderr is reported, not our broken pipe.
+        let mut failing =
+            CommandLlm::parse("ls /clipper-no-such-dir", Duration::from_secs(10)).unwrap();
+        let err = failing.complete(&prompt).unwrap_err();
+        assert!(err.contains("ls failed"), "{err}");
+        assert!(err.contains("clipper-no-such-dir"), "{err}");
+    }
+
+    #[test]
+    fn command_llm_timeout_covers_writing_the_prompt() {
+        let prompt = "x".repeat(1_000_000);
+        let mut stuck = CommandLlm::parse("sleep 10", Duration::from_millis(200)).unwrap();
+        let started = Instant::now();
+        let err = stuck.complete(&prompt).unwrap_err();
         assert!(err.contains("no reply within 200ms"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(5));
     }

@@ -554,3 +554,34 @@ a human, not another commit.
    `CLIPPER_REAL_VOD=vod.mp4 CLIPPER_REAL_SOURCE="--faster-whisper tiny.en"`. Record the
    `loud_rank > 5` count and the `has no speech` lines.
 3. Fix whatever that run breaks, then mark M2 done in the README.
+
+## 2026-12-19 — The model timeout did not cover writing the prompt
+
+**What changed**
+- `CommandLlm::complete` writes the prompt on its own thread. Before, it wrote the whole
+  prompt first and only then started the `--rank-timeout` clock.
+- A failed prompt write is no longer an error by itself. If the command quit early, the run
+  now reports that command's own stderr instead of `Broken pipe`.
+- Two new tests send a 1 MB prompt to commands that never read stdin: `sleep 10` must hit a
+  200 ms timeout, and `ls /clipper-no-such-dir` must report the missing directory. Both failed
+  before the fix. 23 unit tests, no crates added.
+
+**Why this step.** The run that closes M2 still needs a person (`ollama list` was refused
+approval again), and the last entry warned against adding more untested hardening. This is
+different: it is a bug in shipped code, reproduced here without a model. The README promised
+that `--rank-timeout` caps each call, and that was not true. The hidden error matters for the
+real run too, because a ranker command that exits at once should say why.
+
+**Gotcha.** The timeout entry above gave stdout and stderr their own threads because a full
+pipe blocks the writer, then left stdin as a plain `write_all`. The same rule applies in that
+direction: once the pipe buffer is full (64 KiB by default on Linux), *we* are the blocked
+writer. With the old code, the 200 ms timeout on `sleep 10` took 10 seconds, and then failed
+with `Broken pipe`, not a timeout. The existing timeout test missed it because its prompt was
+one byte, which always fits in the buffer. If a child process has three pipes and a deadline,
+all three need to be off the thread that watches the clock.
+
+**Not verified.** Still no run against a real model or Whisper engine. A prompt over 64 KiB
+needs a very long `--window`, so the hang was unlikely at the default 30 s. If a command exits
+but leaves a grandchild holding stdout open, reading the reply can still outlast the timeout.
+
+**Next step.** Unchanged, and it needs a person: the three steps in the previous entry.

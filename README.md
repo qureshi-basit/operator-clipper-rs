@@ -56,8 +56,8 @@ and cuts vertical clips.
   and keeps the `N` it rates highest. Without it the LLM sees only the top `N`, so it can
   reorder them but never bring in a quieter window. `--top 5 --candidates 20` costs 20
   model calls.
-- `--rank-timeout SECS` (needs `--rank-cmd`, default 120) caps each model call. A call that
-  runs longer is killed and the run stops with `… gave no reply within 120s`, so a stuck
+- `--rank-timeout SECS` (needs `--rank-cmd`, default 120) caps each model call, including
+  the time spent sending the prompt. A call that runs longer is killed and the run stops with `… gave no reply within 120s`, so a stuck
   model server fails the run instead of hanging it. A timeout is not retried.
 - `clipper cut <video> <start_secs> <end_secs> <out.mp4>` cuts that range, center-crops
   to 9:16 (keeps the full width if the source is already narrower), scales to 1080x1920
@@ -66,8 +66,8 @@ and cuts vertical clips.
   JSON output (including string escaping), SRT parsing/slicing, the ffmpeg cut
   arguments, and LLM prompt building, reply parsing (including Markdown-decorated and JSON scores),
   ranking, the one-retry rule and the no-speech skip, including Whisper's non-speech tags (with a fake model, plus a
-  stdin round trip through `cat`, a `sleep` killed by the per-call timeout, and a 1 MB reply
-  read without deadlocking on the pipe), the audio-extraction, `whisper-cli` and
+  stdin round trip through `cat`, a `sleep` killed by the per-call timeout, a 1 MB reply
+  read without deadlocking on the pipe, and a 1 MB prompt to commands that never read it), the audio-extraction, `whisper-cli` and
   `whisper-ctranslate2` arguments, reading the SRT back from a stand-in for each engine (an
   `sh -c` script), and the detect flag conflicts.
 - An end-to-end test (`tests/e2e.rs`) runs the built `clipper` binary with real ffmpeg on a
@@ -119,7 +119,7 @@ vertical clips and post them.
   command, a wider LLM candidate pool (`--candidates`), per-window `loud_rank` and LLM
   timing for measuring the ranker, tolerant score parsing (Markdown or JSON replies) with one retry per window, no
   model call for windows without speech (including Whisper's `[BLANK_AUDIO]`/`[Music]` tags), a
-  per-call model timeout (`--rank-timeout`), running whisper.cpp (`--whisper-model`) or faster-whisper (`--faster-whisper`)
+  per-call model timeout (`--rank-timeout`) that also covers sending the prompt, running whisper.cpp (`--whisper-model`) or faster-whisper (`--faster-whisper`)
   from clipper, keeping that transcript for re-ranking runs (`--save-transcript`), and an end-to-end test of the whole pipeline with real ffmpeg and stand-in
   models done, plus an opt-in real-model test (`tests/real_models.rs`) that turns that run into
   one command; actually running it with a real Whisper engine and a real local model is still to do)

@@ -585,3 +585,33 @@ needs a very long `--window`, so the hang was unlikely at the default 30 s. If a
 but leaves a grandchild holding stdout open, reading the reply can still outlast the timeout.
 
 **Next step.** Unchanged, and it needs a person: the three steps in the previous entry.
+
+## 2026-12-21 — The model timeout stopped at the child, not its pipes
+
+**What changed**
+- `drain` now sends the pipe's bytes over an `mpsc` channel instead of returning a join
+  handle. After the command exits, `complete` waits for stdout (and stderr on failure) with
+  `recv_timeout` until the same `--rank-timeout` deadline, not with an unbounded `join`.
+- New test: `sh -c "sleep 10 & echo SCORE: 5"` with a 300 ms timeout must fail with
+  `no reply within 300ms` in under 5 s. 24 unit tests, no crates added.
+
+**Why this step.** The run that closes M2 still needs a person: even `command -v ollama`
+was refused approval this session. As in the last entry, this is a bug in shipped code,
+reproduced without a model, not new hardening. That entry's "Not verified" section named it:
+a command that exits but leaves a grandchild holding stdout could outlast the timeout.
+Wrapping a model in a shell script (`--rank-cmd ./rank.sh`) is a normal way to call one, and
+a stray `&` in that script is all it takes.
+
+**Gotcha.** "The child exited" does not mean "stdout is closed". A background process
+inherits the pipe's write end, so `read_to_end` waits for *it*. I checked by putting a
+blocking `recv()` back in: the 300 ms timeout took 10.01 s, and then the call *succeeded*
+with `SCORE: 5`. So the old code did not just hang. It quietly ignored the timeout.
+`try_wait` gives you the child's exit, and only end of file on the pipe tells you the
+output is complete. The deadline has to cover both.
+
+**Not verified.** The abandoned grandchild keeps running (killing it needs a process group
+and a signal, which std doesn't expose without `unsafe`/libc). Still no run against a real
+model or Whisper engine.
+
+**Next step.** Unchanged, and it needs a person: the three steps in the 2026-12-18
+"Blocked" entry (real `ollama` ranker run, then the faster-whisper VOD run, then mark M2 done).

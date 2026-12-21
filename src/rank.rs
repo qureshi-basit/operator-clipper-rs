@@ -4,6 +4,7 @@
 
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,13 +38,17 @@ impl CommandLlm {
 }
 
 /// Drains a pipe on its own thread, so a chatty child cannot block on a full pipe while
-/// `complete` is polling it for exit.
-fn drain(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
+/// `complete` is polling it for exit. The bytes arrive on a channel, not a join handle, so
+/// the caller can stop waiting at the deadline: a grandchild the command left running in
+/// the background keeps the pipe open, and the read only ends when that grandchild does.
+fn drain(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = pipe.read_to_end(&mut buf);
-        buf
-    })
+        let _ = tx.send(buf);
+    });
+    rx
 }
 
 impl Llm for CommandLlm {
@@ -67,6 +72,12 @@ impl Llm for CommandLlm {
         let stderr = drain(child.stderr.take().expect("stderr is piped"));
         // std has no wait-with-timeout, so poll; 50 ms is nothing next to a model call.
         let deadline = Instant::now() + self.timeout;
+        let timed_out = || {
+            format!(
+                "{} gave no reply within {:?} (raise --rank-timeout)",
+                self.program, self.timeout
+            )
+        };
         let status = loop {
             if let Some(status) = child
                 .try_wait()
@@ -77,17 +88,19 @@ impl Llm for CommandLlm {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                // The drain threads are not joined: a grandchild could still hold the pipes.
-                return Err(format!(
-                    "{} gave no reply within {:?} (raise --rank-timeout)",
-                    self.program, self.timeout
-                ));
+                return Err(timed_out());
             }
             thread::sleep(Duration::from_millis(50));
         };
-        let out = stdout.join().unwrap_or_default();
+        // shortcut: a grandchild still holding the pipe is abandoned, not killed (that needs
+        // a process group and a signal); revisit if stray model processes pile up.
+        let collect = |rx: mpsc::Receiver<Vec<u8>>| {
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|_| timed_out())
+        };
+        let out = collect(stdout)?;
         if !status.success() {
-            let err = stderr.join().unwrap_or_default();
+            let err = collect(stderr)?;
             return Err(format!(
                 "{} failed:\n{}",
                 self.program,
@@ -395,6 +408,21 @@ mod tests {
         let started = Instant::now();
         let err = stuck.complete(&prompt).unwrap_err();
         assert!(err.contains("no reply within 200ms"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn command_llm_timeout_covers_a_background_process_holding_stdout() {
+        // `sh` exits at once, but the backgrounded `sleep` inherits stdout and keeps it open,
+        // so the reply never reaches end of file. Built by hand: `parse` cannot quote.
+        let mut wrapper = CommandLlm {
+            program: "sh".into(),
+            args: vec!["-c".into(), "sleep 10 & echo SCORE: 5".into()],
+            timeout: Duration::from_millis(300),
+        };
+        let started = Instant::now();
+        let err = wrapper.complete("x").unwrap_err();
+        assert!(err.contains("no reply within 300ms"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
